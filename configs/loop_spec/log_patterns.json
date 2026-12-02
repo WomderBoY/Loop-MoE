@@ -1,6 +1,1 @@
-[
-  {
-    "regex": "^.*Loading model from scratch\\.\\.\\.$",
-    "phase": "load_model"
-  }
-]
+[]
