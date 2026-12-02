@@ -40,7 +40,7 @@ H3 的 Inkling mask 真正不派发被丢弃的专家槽位；IFM 的 H3 先用�
 
 本轮未执行本节命令。Inkling mask 核支持 SM100/SM120，优先 `pku_pro5000`；不要拿 A800 跑这个 NVFP4 实现。IFM 辅助路径可以用 A800。每次模型入口都会检查显卡进程/显存/利用率，获取协作锁后再次检查；没有空闲卡就立即退出，显式指定的卡忙时不会换到别的卡。
 
-代码在分支 `orx/looped-moe-spec-inkling-first-hypothesis-probes`。项目实验入口仍是 `bash scripts/run_experiment.sh`，任务由提交的 `configs/experiment.json` 决定，默认只有 Stage 0；项目运行器会把提交快照送到服务器。下述命令也便于人工在服务器诊断，当前不执行。
+代码在本地分支 `orx/looped-moe-spec-inkling-first-hypothesis-probes`。**GitHub 推送被自动审批拦截，尚未发布本次提交**；仓库是公开仓库，需要用户明确确认后才能同步。下面的 clone 命令仅供发布完成后使用，当前以本地提交和项目产物中的源码快照为准。项目实验入口仍是 `bash scripts/run_experiment.sh`，任务由提交的 `configs/experiment.json` 决定，默认只有 Stage 0；项目运行器会把提交快照送到服务器。下述命令也便于人工在服务器诊断，当前不执行。
 
 ```bash
 # 仅需手工检查时，在远端拿到同一提交的源码；不用于计算任务运输。
