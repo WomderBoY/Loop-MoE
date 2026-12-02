@@ -1,0 +1,9 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "h1"},
+    {"phase": "collect"},
+    {"phase": "h4", "of": 1, "unit": "analysis"},
+    {"phase": "h6", "of": 1, "unit": "analysis"}
+  ]
+}

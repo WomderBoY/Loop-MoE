@@ -1,0 +1,17 @@
+{
+  "inkling": {
+    "repo": "thinkingmachines/Inkling-2-Mini",
+    "revision": "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9",
+    "local_dir": "thinkingmachines__Inkling-2-Mini"
+  },
+  "ifm_ouro": {
+    "repo": "IFM/LoopedLM-P1-moe-ouro-500b",
+    "revision": "f0e9c8af22c10f34ac716c52495ceb00525f3556",
+    "local_dir": "IFM__LoopedLM-P1-moe-ouro-500b"
+  },
+  "ifm_huginn": {
+    "repo": "IFM/LoopedLM-P1-moe-huginn-500b",
+    "revision": "f1321d5272a11348d5093ad7ab1d310eb9de2e11",
+    "local_dir": "IFM__LoopedLM-P1-moe-huginn-500b"
+  }
+}

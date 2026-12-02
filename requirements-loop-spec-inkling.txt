@@ -1,0 +1,10 @@
+# Immutable vLLM wheel (not a moving nightly index). Linux x86_64, Python >=3.10.
+# CUDA/PyTorch versions are constrained by this official wheel; record pip freeze.
+vllm @ https://wheels.vllm.ai/7cc0ac0135df0ec20c72bbc1819e8c8e8bcb9480/vllm-0.35.0rc1.dev55%2Bg7cc0ac013-cp38-abi3-manylinux_2_28_x86_64.whl
+transformers==5.25.0
+huggingface_hub>=0.36.0
+safetensors>=0.6.0
+numpy>=2.0
+pyarrow>=20.0
+datasets>=4.0
+nvidia-ml-py>=12.535.0

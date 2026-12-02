@@ -1,3 +1,6 @@
+> 当前实验分支：**Looped MoE 自投机假设验证**，Inkling 为主要模型，IFM 为辅助。
+> 中文代码说明、H1–H6 实现范围与运行命令见 [实验 README](docs/moe-loop-spec-README-zh.md)。原讨论方案见 [研究方案](docs/moe-loop-spec-plan.md)。本轮只交付代码，未启动实验。
+
 # LoopSched-MoE：面向 Looped Transformer 的 MoE 专家调度研究（ICML 2027）
 
 本项目面向 **ICML 2027**，聚焦于利用 Looped Transformer 特有的跨轮（Loop）结构与误差几何信息，在不微调模型权重的前提下显著提升 **Looped Sparse MoE** 模型的推理效率与质量–计算帕累托前沿。

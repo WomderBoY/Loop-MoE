@@ -38,6 +38,11 @@ IDEA="$("$SYS_PY" -c "import json,sys; print(json.load(open(sys.argv[1]))['idea'
 ASSETS="$("$SYS_PY" -c "import json,sys; print(','.join(json.load(open(sys.argv[1])).get('assets', [])))" "$CONFIG_PATH")"
 NEED_XLLM="$("$SYS_PY" -c "import json,sys; print(1 if json.load(open(sys.argv[1])).get('need_xllm', False) else 0)" "$CONFIG_PATH")"
 
+# This node keeps the project run contract, with its workload chosen in committed config.
+if [[ "$IDEA" == "loop_moe_spec" ]]; then
+  exec bash scripts/run_loop_spec.sh
+fi
+
 echo "[run] ROOT_DIR=$ROOT_DIR"
 echo "[run] CONFIG_PATH=$CONFIG_PATH"
 echo "[run] IDEA=$IDEA ASSETS=$ASSETS NEED_XLLM=$NEED_XLLM EXIT_IF_NO_IDLE_GPU=$EXIT_IF_NO_IDLE_GPU"

@@ -1,0 +1,16 @@
+# Isolated IFM probe environment. Existing dependency tooling remains intact.
+torch==2.15.0
+transformers==5.25.0
+huggingface_hub>=0.36.0
+safetensors>=0.6.0
+einops>=0.8.0
+numpy>=2.0
+pyarrow>=20.0
+datasets>=4.0
+tiktoken==0.8.0
+sentencepiece>=0.2.0
+blobfile>=2.1.0
+typeguard>=4.5.0
+fire>=0.6.0
+submitit>=1.5.0
+nvidia-ml-py>=12.535.0

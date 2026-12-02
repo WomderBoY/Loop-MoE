@@ -23,3 +23,7 @@ __pycache__/
 /runs/
 /slides/
 /.presentation-validation/
+
+# Session-private probe environments and server dependencies
+/.venv-spec-*/
+/.deps/

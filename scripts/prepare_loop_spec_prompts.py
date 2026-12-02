@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Pinned public benchmark/train prompts. Downloads text only; no model loading."""
+
+from __future__ import annotations
+import argparse
+import hashlib
+import json
+from pathlib import Path
+
+SOURCES = {
+    "math": ("openai/gsm8k", "main", "740312add88f781978c0658806c59bc2815b9866"),
+    "code_train": (
+        "google-research-datasets/mbpp",
+        "full",
+        "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+    ),
+    "code_eval": (
+        "openai/openai_humaneval",
+        None,
+        "7dce6050a7d6d172f3cc5c32aa97f52fa1a2e544",
+    ),
+    "dialogue": (
+        "HuggingFaceH4/ultrachat_200k",
+        None,
+        "8049631c405ae6576f93f445c6b8166f76f5505a",
+    ),
+}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--output", default="runs/loop-spec-data/prompts.jsonl")
+    p.add_argument("--train-per-domain", type=int, default=192)
+    p.add_argument("--eval-per-domain", type=int, default=32)
+    args = p.parse_args()
+    from datasets import load_dataset
+
+    rows = []
+    seen = set()
+    for domain in ["math", "code", "dialogue"]:
+        for heldout in [False, True]:
+            key = (
+                "code_eval"
+                if domain == "code" and heldout
+                else "code_train"
+                if domain == "code"
+                else domain
+            )
+            repo, name, revision = SOURCES[key]
+            split = (
+                ("test_sft" if heldout else "train_sft")
+                if domain == "dialogue"
+                else ("test" if heldout else "train")
+            )
+            stream = load_dataset(
+                repo, name, split=split, revision=revision, streaming=True
+            )
+            count = args.eval_per_domain if heldout else args.train_per_domain
+            done = 0
+            for index, item in enumerate(stream):
+                if domain == "math":
+                    prompt = (
+                        item["question"]
+                        + "\nExplain your reasoning and give the final numerical answer."
+                    )
+                elif domain == "code":
+                    prompt = item["prompt"] if heldout else item["text"]
+                else:
+                    user = next(
+                        (m["content"] for m in item["messages"] if m["role"] == "user"),
+                        None,
+                    )
+                    if not user:
+                        continue
+                    prompt = user
+                digest = hashlib.sha256(prompt.encode()).hexdigest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                assigned = (
+                    "eval"
+                    if heldout
+                    else ("calibration" if int(digest[:8], 16) % 4 == 0 else "train")
+                )
+                rows.append(
+                    dict(
+                        id=f"{domain}-{split}-{index}",
+                        domain=domain,
+                        prompt=prompt,
+                        format="raw" if domain == "code" and heldout else "chat",
+                        split=assigned,
+                        source=dict(
+                            repo=repo, revision=revision, split=split, index=index
+                        ),
+                    )
+                )
+                done += 1
+                if done >= count:
+                    break
+            if done < count:
+                raise RuntimeError(
+                    f"Only {done} usable rows from {repo}:{split}, requested {count}"
+                )
+    path = Path(args.output)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x") as fp:
+        for row in rows:
+            fp.write(json.dumps(row, ensure_ascii=False) + "\n")
+    path.with_suffix(".sources.json").write_text(
+        json.dumps(
+            dict(
+                sources=SOURCES,
+                note="Training/gate calibration use train splits only. GSM8K test and HumanEval are eval-only. No benchmark code is executed.",
+            ),
+            indent=2,
+        )
+        + "\n"
+    )
+    print(
+        json.dumps(
+            dict(
+                rows=len(rows),
+                path=str(path),
+                splits={
+                    s: sum(r["split"] == s for r in rows)
+                    for s in ["train", "calibration", "eval"]
+                },
+            )
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
