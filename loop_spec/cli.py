@@ -149,9 +149,11 @@ def main(argv=None):
             return
         from .runtime import create_adapter
 
+        report("load_model")
         adapter = create_adapter(
             Path(args.model_dir) / cfg["local_dir"], cfg, args.xllm_loop_dir
         )
+        report("load_model", 1)
         if stage in ["stage0", "h1"]:
             from .benchmark import benchmark_union
 

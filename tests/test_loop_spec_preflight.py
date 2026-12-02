@@ -1,11 +1,33 @@
 import os
+import subprocess
 import unittest
 from unittest.mock import patch, MagicMock
-from loop_spec.preflight import reserve_gpu
+from loop_spec.preflight import provenance, reserve_gpu
 from loop_research.gpu_utils import GPUStatus
 
 
 class DeviceGuardTests(unittest.TestCase):
+    def test_snapshot_commit_uses_run_identity_without_invoking_git(self):
+        with (
+            patch.dict(os.environ, {"ORX_COMMIT": "recorded-snapshot"}),
+            patch("loop_spec.preflight.platform.platform", return_value="test"),
+            patch("loop_spec.preflight.subprocess.check_output") as git,
+        ):
+            self.assertEqual(provenance({})["commit"], "recorded-snapshot")
+            git.assert_not_called()
+
+    def test_unversioned_manual_checkout_falls_back_quietly(self):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("loop_spec.preflight.platform.platform", return_value="test"),
+            patch(
+                "loop_spec.preflight.subprocess.check_output",
+                side_effect=FileNotFoundError,
+            ) as git,
+        ):
+            self.assertEqual(provenance({})["commit"], "snapshot")
+            self.assertEqual(git.call_args.kwargs["stderr"], subprocess.DEVNULL)
+
     def test_mac_rejects_model_compute_before_any_gpu_query(self):
         with (
             patch("loop_spec.preflight.platform.system", return_value="Darwin"),

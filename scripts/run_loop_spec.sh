@@ -27,6 +27,10 @@ PYGUARD
 printf '::orx:: {"phase":"setup","step":0,"of":1}\n'
 CONFIG_PATH="$CONFIG_PATH" SPEC_ENV_DIR="$SPEC_ENV_DIR" XLLM_LOOP_DIR="$XLLM_LOOP_DIR" bash scripts/setup_loop_spec_env.sh
 PYTHON_BIN="$SPEC_ENV_DIR/bin/python"
+export PATH="$SPEC_ENV_DIR/bin:$PATH"
+if [[ -f "$SPEC_ENV_DIR/toolchain.env" ]]; then
+  source "$SPEC_ENV_DIR/toolchain.env"
+fi
 cp "$SPEC_ENV_DIR/resolved-requirements.txt" "$OUT_DIR/resolved-requirements.txt"
 printf '::orx:: {"phase":"setup","step":1,"of":1}\n'
 # Downloads are an explicit separate preparation step, so launching cannot silently

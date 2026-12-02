@@ -6,6 +6,11 @@
       "unit": "env"
     },
     {
+      "phase": "load_model",
+      "of": 1,
+      "unit": "model"
+    },
+    {
       "phase": "h1"
     },
     {
@@ -24,10 +29,10 @@
   ],
   "brief": {
     "question": "Stage 0 Inkling feasibility: does fixed-M expert union affect native fused-layer latency, can shallow routes predict later loops, and is tensor admission/mask overhead small?",
-    "healthy": "Setup creates a fresh isolated Python 3.12 environment and installs a pinned vLLM wheel. Then native route parity must pass before H1, generated plumbing traces, H4 and H6. No head training in this run.",
+    "healthy": "Setup creates an isolated Python 3.12 environment, prepares SHA256-verified private Ubuntu development headers if Python.h is absent, checks C-header compilation, installs the dependency lock, and checks packaged CUDA compiler/Ninja paths before importing vLLM. Model loading has its own load_model stage. Native route parity must then pass before H1, generated plumbing traces, H4 and H6. No head training.",
     "noise": "Fresh isolated Python3.12 setup installs a committed Linux dependency lock, preferring Tsinghua PyPI (8 concurrent downloads), falling back to official PyPI only for versions absent from the mirror, plus a pinned official 213MB vLLM wheel. The previous attempt resolved all 205 dependencies but official PyPI transfers were slow; Tsinghua served the identical-hash torch wheel much faster in a bounded sample. Dependency versions remain unchanged. One minute of quiet setup alone is not a failure; check live network activity before calling a stall.",
-    "worth_a_flag": "Dependency timeout or install error, >=10 minutes of silent setup requiring a fresh network/I/O check, loss of GPU 4 availability, native route mismatch, NaN/zero-expert failure, CUDA OOM, or graph capture failure.",
-    "decided": "Latest user instruction msg_209aadb5 authorizes mirror/other download remedies and prioritizes H1/H4/H6 only. H2/H3/H5 are deferred, not automatically queued. This mirror restart implements that explicit authorization, retaining this node, its dependency lock, and its fixed run command. Prelaunch resolution found 203 mirror packages, one official PyPI fallback (torchcodec), plus the pinned official vLLM URL, with all 205 pins unchanged. Do not relax native route parity or claim speedup from union counts. If this mirror attempt also answers nothing, diagnose it and ask before another relaunch."
+    "worth_a_flag": "Header checksum or compiler-check failure, dependency/install error, >=10 minutes of silent setup requiring a fresh network/I/O check, loss of GPU 4 availability, native route mismatch, NaN/zero-expert failure, CUDA OOM, or graph capture failure.",
+    "decided": "H1/H4/H6 only; H2/H3/H5 remain deferred. Mirror run b2c42150 installed all 205 packages and loaded weights, but failed because system Python.h was absent during Triton driver compilation. The Git warning was caught and provenance correctly recorded the snapshot; this is fixed to prefer ORX_COMMIT quietly. Header/toolchain repair is prepared, not launched. Ask for confirmation before the next launch under the repeated-no-answer repair cap. Keep all 205 pins and the fixed run command, retain native-route parity, and never claim speedup from expert counts."
   },
   "watch": {
     "minGapS": 300,

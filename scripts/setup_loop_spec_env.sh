@@ -28,6 +28,9 @@ else
 fi
 if [[ "$MODEL_KIND" == inkling ]]; then
   "$SPEC_PYTHON" -c 'import sys; assert sys.version_info[:2] == (3,12), "Inkling dependency lock targets Python 3.12"'
+  "$SPEC_PYTHON" -m loop_spec.toolchain --headers-only \
+    --deps-dir "$ROOT_DIR/.deps" --env-file "$SPEC_ENV_DIR/toolchain.env"
+  source "$SPEC_ENV_DIR/toolchain.env"
   # Same locked versions, different transport. The commit-addressed vLLM URL in
   # the lock stays official and can reuse uv's completed shared download cache.
   PACKAGE_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
@@ -48,6 +51,9 @@ if [[ "$MODEL_KIND" == inkling ]]; then
   else
     "$SPEC_PYTHON" -m pip check
   fi
+  "$SPEC_PYTHON" -m loop_spec.toolchain \
+    --deps-dir "$ROOT_DIR/.deps" --env-file "$SPEC_ENV_DIR/toolchain.env"
+  source "$SPEC_ENV_DIR/toolchain.env"
   "$SPEC_PYTHON" -c 'from loop_spec.preflight import inkling_capabilities; print(inkling_capabilities())'
 else
   "${INSTALL[@]}" -r requirements-loop-spec-ifm.txt --extra-index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}"

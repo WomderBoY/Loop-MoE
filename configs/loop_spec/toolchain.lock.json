@@ -1,0 +1,17 @@
+{
+  "python_headers": {
+    "package": "libpython3.12-dev",
+    "version": "3.12.3-1ubuntu0.18",
+    "os_id": "ubuntu",
+    "os_version": "24.04",
+    "machine": "x86_64",
+    "python": [3, 12],
+    "filename": "libpython3.12-dev_3.12.3-1ubuntu0.18_amd64.deb",
+    "size": 5683894,
+    "sha256": "f44ecc7ae683250347921fe713e39000276c71cfb601f9c5ff285bcb28b80429",
+    "urls": [
+      "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/pool/main/p/python3.12/libpython3.12-dev_3.12.3-1ubuntu0.18_amd64.deb",
+      "https://archive.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12-dev_3.12.3-1ubuntu0.18_amd64.deb"
+    ]
+  }
+}
