@@ -8,12 +8,21 @@ CONFIG_PATH="${CONFIG_PATH:-configs/loop_spec/inkling.json}"
 BASE_PYTHON="${BASE_PYTHON:-$(command -v python3)}"
 MODEL_KIND="$("$BASE_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' "$CONFIG_PATH")"
 SPEC_ENV_DIR="${SPEC_ENV_DIR:-$ROOT_DIR/.venv-spec-$MODEL_KIND}"
+# uv is a standalone installer; using its binary does not share the old venv.
+UV_BIN="$(command -v uv || true)"
+if [[ -z "$UV_BIN" && -x "$HOME/inkling-vllm-env/bin/uv" ]]; then
+  UV_BIN="$HOME/inkling-vllm-env/bin/uv"
+fi
 if [[ ! -x "$SPEC_ENV_DIR/bin/python" ]]; then
-  "$BASE_PYTHON" -m venv "$SPEC_ENV_DIR"
+  if [[ -n "$UV_BIN" ]]; then
+    "$UV_BIN" venv --python "$BASE_PYTHON" "$SPEC_ENV_DIR"
+  else
+    "$BASE_PYTHON" -m venv "$SPEC_ENV_DIR"
+  fi
 fi
 SPEC_PYTHON="$SPEC_ENV_DIR/bin/python"
-if command -v uv >/dev/null 2>&1; then
-  INSTALL=(uv pip install --python "$SPEC_PYTHON")
+if [[ -n "$UV_BIN" ]]; then
+  INSTALL=("$UV_BIN" pip install --python "$SPEC_PYTHON")
 else
   INSTALL=("$SPEC_PYTHON" -m pip install)
 fi
@@ -36,5 +45,9 @@ else
   fi
   git -C "$XLLM_LOOP_DIR" checkout --detach "$XLLM_REV"
 fi
-"$SPEC_PYTHON" -m pip freeze > "$SPEC_ENV_DIR/resolved-requirements.txt"
+if [[ -n "$UV_BIN" ]]; then
+  "$UV_BIN" pip freeze --python "$SPEC_PYTHON" > "$SPEC_ENV_DIR/resolved-requirements.txt"
+else
+  "$SPEC_PYTHON" -m pip freeze > "$SPEC_ENV_DIR/resolved-requirements.txt"
+fi
 printf 'Environment ready: %s\n' "$SPEC_ENV_DIR"

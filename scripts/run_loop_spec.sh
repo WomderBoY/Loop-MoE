@@ -13,6 +13,17 @@ OUT_DIR="${OUT_DIR:-$STORAGE_BASE/runs/${ORX_RUN_ID:-manual-$(date +%Y%m%d-%H%M%
 SPEC_ENV_DIR="${SPEC_ENV_DIR:-$ROOT_DIR/.venv-spec-$MODEL_KIND}"
 XLLM_LOOP_DIR="${XLLM_LOOP_DIR:-$ROOT_DIR/.deps/xllm-loop}"
 mkdir -p "$OUT_DIR"
+export VLLM_ENABLE_V1_MULTIPROCESSING=0
+export PYTHONUNBUFFERED=1
+printf '[spec-run] commit=%s host=%s model_dir=%s out_dir=%s\n' "${ORX_COMMIT:-manual}" "$(hostname)" "$MODEL_DIR" "$OUT_DIR"
+"$SYS_PY" -c 'import json,sys; print("[spec-run] config="+json.dumps(json.load(open(sys.argv[1])),sort_keys=True))' "$CONFIG_PATH"
+# Check before dependency installation; the model entry checks again after setup.
+"$SYS_PY" - "$CONFIG_PATH" <<'PYGUARD'
+import json, sys
+from loop_spec.preflight import reserve_gpu
+with reserve_gpu(json.load(open(sys.argv[1]))) as gpu:
+    print('[spec-run] idle GPU preflight: '+json.dumps(gpu),flush=True)
+PYGUARD
 printf '::orx:: {"phase":"setup","step":0,"of":1}\n'
 CONFIG_PATH="$CONFIG_PATH" SPEC_ENV_DIR="$SPEC_ENV_DIR" XLLM_LOOP_DIR="$XLLM_LOOP_DIR" bash scripts/setup_loop_spec_env.sh
 PYTHON_BIN="$SPEC_ENV_DIR/bin/python"

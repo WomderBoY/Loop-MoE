@@ -3,6 +3,6 @@
 <signal name="scheduler_us" label="Scheduler and mask median" unit="us" digits="2" better="lower" />
 <signal name="requests" label="Collected requests" digits="0" />
 <view headline="union_ratio future_recall scheduler_us">
-  <text>Inkling is primary; IFM is auxiliary. Hypothesis probes only. Expert counts and offline cost models are not end-to-end speedup. No run is authorized until the user reports free GPUs.</text>
+  <text>Inkling is primary; IFM is auxiliary. Hypothesis probes only. Expert counts and offline cost models are not end-to-end speedup. The user authorized Stage 0 on pku_pro5000 on 2026-12-03; one idle GPU, with repeated occupancy checks.</text>
   <stats of="union_ratio future_recall scheduler_us requests" />
 </view>

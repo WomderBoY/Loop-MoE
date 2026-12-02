@@ -20,6 +20,8 @@ def reserve_gpu(cfg):
 
     allowed = os.environ.get("CUDA_VISIBLE_DEVICES")
     requested = os.environ.get("LOOP_GPU_INDEX")
+    if not requested and cfg.get("gpu_index") is not None:
+        requested = str(cfg["gpu_index"])
     lock = None
     for gpu in query_gpus():
         if requested and str(gpu.index) != requested:

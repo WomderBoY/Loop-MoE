@@ -124,5 +124,6 @@
     "dspark_tokens": 8,
     "warmup": 3,
     "repeats": 10
-  }
+  },
+  "gpu_index": 4
 }
