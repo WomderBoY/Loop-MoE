@@ -27,7 +27,14 @@ else
   INSTALL=("$SPEC_PYTHON" -m pip install)
 fi
 if [[ "$MODEL_KIND" == inkling ]]; then
-  "${INSTALL[@]}" -r requirements-loop-spec-inkling.txt
+  "$SPEC_PYTHON" -c 'import sys; assert sys.version_info[:2] == (3,12), "Inkling dependency lock targets Python 3.12"'
+  echo '[spec-setup] Installing Linux/Python3.12 resolved dependency lock (transformers 5.24.1)'
+  "${INSTALL[@]}" -r requirements-loop-spec-inkling.lock.txt
+  if [[ -n "$UV_BIN" ]]; then
+    "$UV_BIN" pip check --python "$SPEC_PYTHON"
+  else
+    "$SPEC_PYTHON" -m pip check
+  fi
   "$SPEC_PYTHON" -c 'from loop_spec.preflight import inkling_capabilities; print(inkling_capabilities())'
 else
   "${INSTALL[@]}" -r requirements-loop-spec-ifm.txt --extra-index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}"
