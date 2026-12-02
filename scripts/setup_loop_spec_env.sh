@@ -28,8 +28,21 @@ else
 fi
 if [[ "$MODEL_KIND" == inkling ]]; then
   "$SPEC_PYTHON" -c 'import sys; assert sys.version_info[:2] == (3,12), "Inkling dependency lock targets Python 3.12"'
-  echo '[spec-setup] Installing Linux/Python3.12 resolved dependency lock (transformers 5.24.1)'
-  "${INSTALL[@]}" -r requirements-loop-spec-inkling.lock.txt
+  # Same locked versions, different transport. The commit-addressed vLLM URL in
+  # the lock stays official and can reuse uv's completed shared download cache.
+  PACKAGE_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+  export UV_CONCURRENT_DOWNLOADS=8
+  printf '[spec-setup] Installing Linux/Python3.12 dependency lock via %s with official PyPI fallback (transformers 5.24.1)\n' "$PACKAGE_INDEX"
+  if [[ -n "$UV_BIN" ]]; then
+    # Prefer the mirror, but it may not yet contain a recent locked version
+    # (e.g. torchcodec 1.0.0). All requirements are pinned, including transitives;
+    # fallback changes the download source, never the required version.
+    "${INSTALL[@]}" --index "$PACKAGE_INDEX" --default-index https://pypi.org/simple \
+      --index-strategy unsafe-first-match -r requirements-loop-spec-inkling.lock.txt
+  else
+    "${INSTALL[@]}" --index-url "$PACKAGE_INDEX" --extra-index-url https://pypi.org/simple \
+      -r requirements-loop-spec-inkling.lock.txt
+  fi
   if [[ -n "$UV_BIN" ]]; then
     "$UV_BIN" pip check --python "$SPEC_PYTHON"
   else

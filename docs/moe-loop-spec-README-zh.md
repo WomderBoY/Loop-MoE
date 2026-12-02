@@ -78,9 +78,13 @@ export IFM_PYTHON="$PWD/.venv-spec-ifm_ouro/bin/python"
 # --xllm-loop-dir "$PWD/.deps/xllm-loop"
 ```
 
-## 5. 未来有空闲卡后的运行次序
+## 5. 运行次序与当前授权范围
 
-先 `nvidia-smi` 确认卡空闲，再设 `LOOP_GPU_INDEX`；入口会再次检查。不要当前执行。默认 smoke 提示有 66 条，仅检查接线，不能拿它代替正式 benchmark。
+2026-12-03 最新安排：先完成 Inkling 的 **H1、H4、H6** 并检查结果；H2、H3、H5 暂缓，不自动接续启动。以下后续阶段命令保留供备查。
+
+服务器第二次启动已成功解析全部 205 个锁定依赖，但官方 PyPI 的下载较慢。同一 `torch==2.14.0` CPython 3.12 wheel 的短样本测速中，官方源约 0.043 MiB/s，清华镜像约 3.27 MiB/s；镜像索引公布的 SHA256 与官方一致。安装脚本因此优先使用清华 PyPI 镜像，uv 限制为 8 个并发下载；镜像未同步的锁定版本（预检发现 `torchcodec==1.0.0`）回退到官方 PyPI。全部直接、间接依赖仍取同一份固定版本锁，vLLM 仍使用官方固定 commit wheel URL。该测速不能当作整套环境安装完成时间的保证。已完成的 uv 下载缓存可复用，运行环境仍在每次运行自己的目录中重新创建。
+
+先 `nvidia-smi` 确认卡空闲，再设 `LOOP_GPU_INDEX`；入口会再次检查。默认 smoke 提示有 66 条，仅检查接线，不能拿它代替正式 benchmark。
 
 ```bash
 # 一次 Stage 0：原生路由校验 -> H1 -> 采集 -> H4 -> H6，不训练头。
