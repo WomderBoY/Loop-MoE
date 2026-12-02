@@ -1,9 +1,36 @@
 {
   "plan": [
-    {"phase": "setup", "of": 1, "unit": "env"},
-    {"phase": "h1"},
-    {"phase": "collect"},
-    {"phase": "h4", "of": 1, "unit": "analysis"},
-    {"phase": "h6", "of": 1, "unit": "analysis"}
-  ]
+    {
+      "phase": "setup",
+      "of": 1,
+      "unit": "env"
+    },
+    {
+      "phase": "h1"
+    },
+    {
+      "phase": "collect"
+    },
+    {
+      "phase": "h4",
+      "of": 1,
+      "unit": "analysis"
+    },
+    {
+      "phase": "h6",
+      "of": 1,
+      "unit": "analysis"
+    }
+  ],
+  "brief": {
+    "question": "Stage 0 Inkling feasibility: does fixed-M expert union affect native fused-layer latency, can shallow routes predict later loops, and is tensor admission/mask overhead small?",
+    "healthy": "Setup creates a fresh isolated Python 3.12 environment and installs a pinned vLLM wheel. Then native route parity must pass before H1, generated plumbing traces, H4 and H6. No head training in this run.",
+    "noise": "First environment resolution/download can be silent for several minutes. At the 2026-12-03 setup review, uv PID 2523233 was alive with a recently receiving HTTPS connection and the wheel endpoint returned HTTP headers for a 212918601-byte object. GPU 4 was still unused. One minute without setup log output alone is not a failure. Smoke prompts do not establish benchmark quality.",
+    "worth_a_flag": "Dependency timeout or install error, >=10 minutes of silent setup requiring a fresh network/I/O check, loss of GPU 4 availability, native route mismatch, NaN/zero-expert failure, CUDA OOM, or graph capture failure.",
+    "decided": "Keep flag f0a7e81ef: live installation network activity was verified, so do not cancel solely for the initial 1-minute quiet period. Reassess if transfers cease or installation emits errors. No speedup conclusions before actual measurements."
+  },
+  "watch": {
+    "minGapS": 300,
+    "maxGapS": 900
+  }
 }
