@@ -5,12 +5,16 @@ request groups. BCE is a training loss, not a guarantee of calibration.
 """
 
 from __future__ import annotations
-import hashlib
 import json
+import os
 from pathlib import Path
 import torch
 from torch import nn
 from .metrics import binary_metrics
+
+
+def _report(phase, step, total, **metrics):
+    print("::orx:: " + json.dumps(dict(phase=phase, step=step, of=total, unit="requests", m=metrics)), flush=True)
 
 
 class DraftHead(nn.Module):
@@ -60,8 +64,10 @@ class DraftHead(nn.Module):
         emb = nn.functional.embedding(candidates, self.readout.weight)
         prob = logits.softmax(-1)
         top2 = prob.topk(2, dim=-1).values
+        candidate_prob = prob.gather(-1, candidates.unsqueeze(-1)).squeeze(-1)
+        competitor = torch.where(candidates == logits.argmax(-1), top2[..., 1], top2[..., 0])
         entropy = -(prob * prob.clamp_min(1e-12).log()).sum(-1)
-        scalar = torch.stack((top2[..., 0], top2[..., 0] - top2[..., 1], entropy), -1)
+        scalar = torch.stack((candidate_prob, candidate_prob - competitor, entropy), -1)
         return self.gate(torch.cat((states, emb, scalar), -1)).squeeze(-1)
 
 
@@ -84,58 +90,72 @@ def trace_files(trace_dir, split):
 
 
 def _windows(path, cfg, device):
+    from .head_data import window_batches
+
     data = torch.load(path, map_location="cpu", weights_only=True)
     depth = cfg["shallow_depth"]
     features, ids = data["features"][depth], data["token_ids"]
-    start, stop = max(0, data["generated_start"] - 1), len(ids) - cfg["horizon"]
-    for at in range(start, stop, cfg["train_window"]):
-        end = min(stop, at + cfg["train_window"])
-        begin = max(0, at - cfg["context_window"])
-        # All supervised positions are on the model-generated trajectory.
-        x = features[begin:end].float().to(device).unsqueeze(0)
-        targets = torch.stack(
-            [ids[at + h : end + h] for h in range(1, cfg["horizon"] + 1)], -1
-        ).to(device)
-        teacher = data["final_top1"][at:end].to(device)
-        yield x, targets, teacher, at - begin
+    for positions in window_batches(data["generated_start"], len(ids), cfg["horizon"],
+                                    cfg["context_window"], cfg["train_window"]):
+        x = torch.stack([features[max(0, at - cfg["context_window"]):at + 1]
+                         for at in positions]).float().to(device)
+        targets = torch.stack([torch.stack([ids[at + h] for h in range(1, cfg["horizon"] + 1)])
+                               for at in positions]).to(device)
+        teacher = data["final_top1"][positions].to(device)
+        yield x, targets, teacher, 0
 
 
 def train_heads(trace_dir, output, cfg):
+    from .head_data import request_groups
+
     torch.manual_seed(cfg["seed"])
+    Path(output).parent.mkdir(parents=True, exist_ok=True)
     hc = cfg["head"]
-    train, calibration, evaluate = [
-        trace_files(trace_dir, split) for split in ["train", "calibration", "eval"]
+    external_eval = cfg.get("inputs", {}).get("eval_trace_dir")
+    groups = request_groups(trace_dir, os.path.expandvars(external_eval) if external_eval else None)
+    train, gate_train, gate_calib, evaluate = [
+        groups[key] for key in ["train", "gate_train", "gate_calibration", "eval"]
     ]
-    # Calibration request groups split again: never fit temperature on gate train examples.
-    gate_train = [
-        p
-        for p in calibration
-        if int(hashlib.sha256(p.name.encode()).hexdigest()[:8], 16) % 2 == 0
-    ]
-    gate_calib = [p for p in calibration if p not in gate_train]
-    if any(not split for split in [train, gate_train, gate_calib, evaluate]):
-        raise ValueError(
-            "Need nonempty disjoint head-train, gate-train, gate-calibration and eval request groups; collect more prompts"
-        )
+    manifests = {key: [str(path) for path in paths] for key, paths in groups.items()}
+    Path(output).with_name("head_request_splits.json").write_text(json.dumps(manifests, indent=2) + "\n")
     first = torch.load(train[0], map_location="cpu", weights_only=True)
-    for path in train + calibration + evaluate:
+    audit_paths = train + gate_train + gate_calib + evaluate
+    generation_alignment = {key: [] for key in ("train", "calibration", "eval")}
+    _report("head_audit", 0, len(audit_paths))
+    for done, path in enumerate(audit_paths, 1):
         meta_data = torch.load(path, map_location="cpu", weights_only=True)
+        sidecar = json.loads(path.with_suffix(".json").read_text())
         if (
             meta_data.get("model", cfg["model"]) != cfg["model"]
             or meta_data["feature_kind"] != first["feature_kind"]
+            or meta_data["group"] != sidecar["group"]
+            or meta_data["split"] != sidecar["split"]
+            or meta_data["vocab_size"] != first["vocab_size"]
+            or meta_data["features"].shape[-1] != first["features"].shape[-1]
         ):
             raise ValueError("Mixed model or feature definitions in head data")
+        generation_alignment[meta_data["split"]].append(float(meta_data["cached_generation_vs_full_prefix_agreement"]))
+        _report("head_audit", done, len(audit_paths))
+        del meta_data
+    print(json.dumps({"head_data_requests": {k: len(v) for k, v in groups.items()}, "initialization": "random dense head; backbone frozen"}), flush=True)
     head = DraftHead(first["features"].shape[-1], first["vocab_size"], hc).cuda()
+    feature_kind = first["feature_kind"]
+    del first
     optimizer = torch.optim.AdamW(
         head.parameters(), lr=hc["learning_rate"], weight_decay=0.01
     )
+    updates = 0
+    _report("head_train", 0, hc["epochs"] * len(train))
     for epoch in range(hc["epochs"]):
         head.train()
         losses = []
-        for path in train:
-            for x, targets, _, offset in _windows(path, hc, "cuda"):
-                logits, _ = head(x)
-                logits = logits[0, offset:]
+        order = torch.randperm(len(train)).tolist()
+        for completed, index in enumerate(order, 1):
+            path = train[index]
+            request_losses = []
+            for x, targets, _, _ in _windows(path, hc, "cuda"):
+                logits, _ = head(x, last_only=True)
+                logits = logits[:, 0]
                 loss = nn.functional.cross_entropy(
                     logits.reshape(-1, head.vocab), targets.reshape(-1)
                 )
@@ -143,7 +163,11 @@ def train_heads(trace_dir, output, cfg):
                 loss.backward()
                 nn.utils.clip_grad_norm_(head.parameters(), 1.0)
                 optimizer.step()
-                losses.append(float(loss.detach()))
+                updates += 1
+                request_losses.append(float(loss.detach()))
+            losses.extend(request_losses)
+            values = {"head_ce": sum(request_losses) / len(request_losses)} if request_losses else {}
+            _report("head_train", epoch * len(train) + completed, hc["epochs"] * len(train), **values)
         if not losses:
             raise ValueError(
                 "No valid training windows; increase generated tokens beyond head horizon"
@@ -152,18 +176,21 @@ def train_heads(trace_dir, output, cfg):
             json.dumps({"head_epoch": epoch + 1, "ce": sum(losses) / len(losses)}),
             flush=True,
         )
+    del optimizer
     for param in head.parameters():
         param.requires_grad_(False)
     for param in head.gate.parameters():
         param.requires_grad_(True)
     head.eval()
     optimizer = torch.optim.AdamW(head.gate.parameters(), lr=hc["gate_learning_rate"])
+    _report("gate_train", 0, hc["gate_epochs"] * len(gate_train))
     for epoch in range(hc["gate_epochs"]):
-        for path in gate_train:
-            for x, _, teacher, offset in _windows(path, hc, "cuda"):
+        for completed, path in enumerate(gate_train, 1):
+            losses = []
+            for x, _, teacher, _ in _windows(path, hc, "cuda"):
                 with torch.no_grad():
-                    logits, state = head(x)
-                    logits, state = logits[0, offset:, 0], state[0, offset:, 0]
+                    logits, state = head(x, last_only=True)
+                    logits, state = logits[:, 0, 0], state[:, 0, 0]
                     candidates = logits.topk(2, -1).indices
                 for rank in range(2):
                     candidate = candidates[:, rank]
@@ -173,16 +200,24 @@ def train_heads(trace_dir, output, cfg):
                     optimizer.zero_grad(set_to_none=True)
                     loss.backward()
                     optimizer.step()
+                    losses.append(float(loss.detach()))
+            values = {"gate_bce": sum(losses) / len(losses)} if losses else {}
+            _report("gate_train", epoch * len(gate_train) + completed, hc["gate_epochs"] * len(gate_train), **values)
+    del optimizer
     # Temperature scaling by held-out BCE; cannot promise ECE before measuring it.
     gate_logits, gate_labels = [], []
+    _report("gate_calibration", 0, len(gate_calib))
     with torch.no_grad():
-        for path in gate_calib:
-            for x, _, teacher, offset in _windows(path, hc, "cuda"):
-                logits, state = head(x)
-                logits, state = logits[0, offset:, 0], state[0, offset:, 0]
-                for candidate in logits.topk(2, -1).indices.unbind(-1):
-                    gate_logits.append(head.acceptance_logits(state, candidate, logits))
-                    gate_labels.append((candidate == teacher).float())
+        for completed, path in enumerate(gate_calib, 1):
+            for x, _, teacher, _ in _windows(path, hc, "cuda"):
+                logits, state = head(x, last_only=True)
+                logits, state = logits[:, 0, 0], state[:, 0, 0]
+                # Calibrate the same top-1 candidate distribution used in H2 eval.
+                # Top-2 training negatives are not silently mixed into calibration.
+                candidate = logits.argmax(-1)
+                gate_logits.append(head.acceptance_logits(state, candidate, logits))
+                gate_labels.append((candidate == teacher).float())
+            _report("gate_calibration", completed, len(gate_calib))
     if not gate_logits:
         raise ValueError("No gate calibration windows")
     g, y = torch.cat(gate_logits), torch.cat(gate_labels)
@@ -191,7 +226,8 @@ def train_heads(trace_dir, output, cfg):
         g[None, :] / temps[:, None], y[None, :].expand(len(temps), -1), reduction="none"
     ).mean(-1)
     head.gate_temperature.copy_(temps[loss.argmin()])
-    summary = evaluate_heads(head, evaluate, hc)
+    _report("gate_calibration", len(gate_calib), len(gate_calib), gate_temperature=float(head.gate_temperature))
+    summary = evaluate_heads(head, evaluate, hc, output=Path(output).with_name("h2_eval_predictions.jsonl"))
     summary.update(
         parameter_count=sum(p.numel() for p in head.parameters()),
         train_requests=len(train),
@@ -199,6 +235,13 @@ def train_heads(trace_dir, output, cfg):
         gate_calibration_requests=len(gate_calib),
         eval_requests=len(evaluate),
         temperature=float(head.gate_temperature),
+        head_optimizer_updates=updates,
+        cached_generation_vs_full_prefix_agreement_by_split={
+            key: sum(values) / len(values) for key, values in generation_alignment.items()
+        },
+        initialization="random dense head; no backbone weight updates",
+        official_dspark_accuracy="not measured in this custom-head pilot; independent control pending",
+        budget_scope="First fixed-budget pilot; a low score does not falsify larger-data or pretrained-head alternatives",
         note="Teacher-trajectory multi-offset agreement; not autoregressive draft acceptance or measured speedup",
     )
     Path(output).parent.mkdir(parents=True, exist_ok=True)
@@ -209,7 +252,7 @@ def train_heads(trace_dir, output, cfg):
             "hidden": head.hidden,
             "vocab": head.vocab,
             "model": cfg["model"],
-            "feature_kind": first["feature_kind"],
+            "feature_kind": feature_kind,
             "summary": summary,
         },
         output,
@@ -218,19 +261,28 @@ def train_heads(trace_dir, output, cfg):
 
 
 @torch.inference_mode()
-def evaluate_heads(head, paths, cfg):
+def evaluate_heads(head, paths, cfg, *, output=None):
     labels, gate_probs = [], []
     correct, total = [0] * cfg["horizon"], [0] * cfg["horizon"]
-    for path in paths:
-        for x, targets, teacher, offset in _windows(path, cfg, "cuda"):
-            logits, state = head(x)
-            logits, state = logits[0, offset:], state[0, offset:]
+    per_request = []
+    predictions = []
+    _report("h2_eval", 0, len(paths))
+    for completed, path in enumerate(paths, 1):
+        meta = json.loads(path.with_suffix(".json").read_text())
+        req_labels, req_probs = [], []
+        req_correct, req_total = [0] * cfg["horizon"], 0
+        for x, targets, teacher, _ in _windows(path, cfg, "cuda"):
+            logits, state = head(x, last_only=True)
+            logits, state = logits[:, 0], state[:, 0]
             pred = logits.argmax(-1)
             for h in range(cfg["horizon"]):
-                correct[h] += int((pred[:, h] == targets[:, h]).sum())
+                matches = int((pred[:, h] == targets[:, h]).sum())
+                correct[h] += matches
+                req_correct[h] += matches
                 total[h] += targets.shape[0]
-            labels.extend((pred[:, 0] == teacher).int().cpu().tolist())
-            gate_probs.extend(
+            req_total += targets.shape[0]
+            req_labels.extend((pred[:, 0] == teacher).int().cpu().tolist())
+            req_probs.extend(
                 torch.sigmoid(
                     head.acceptance_logits(state[:, 0], pred[:, 0], logits[:, 0])
                     / head.gate_temperature
@@ -238,9 +290,40 @@ def evaluate_heads(head, paths, cfg):
                 .cpu()
                 .tolist()
             )
+        labels.extend(req_labels)
+        gate_probs.extend(req_probs)
+        if req_labels:
+            per_request.append(dict(request_id=meta["request_id"], domain=meta["domain"],
+                                    positions=req_total, correct_by_offset=req_correct,
+                                    gate=binary_metrics(req_probs, req_labels)))
+            predictions.append(dict(request_id=meta["request_id"], domain=meta["domain"],
+                                    gate_probabilities=req_probs, gate_labels=req_labels))
+        _report("h2_eval", completed, len(paths))
     if not labels:
         raise ValueError("No held-out generated positions")
+    if output is not None:
+        Path(output).write_text("".join(json.dumps(row) + "\n" for row in predictions))
+    gate = binary_metrics(gate_probs, labels)
+    agreement = [a / b if b else None for a, b in zip(correct, total)]
+    measured = {f"offset_{h + 1}": value for h, value in enumerate(agreement) if value is not None}
+    measured.update(gate_ece=gate["ece"], gate_brier=gate["brier"], teacher_agreement=gate["agreement"])
+    if gate["auroc"] is not None:
+        measured["gate_auroc"] = gate["auroc"]
+    _report("h2_eval", len(paths), len(paths), **measured)
+    domains = {}
+    for domain in sorted({row["domain"] for row in per_request}):
+        rows = [r for r in per_request if r["domain"] == domain]
+        n = sum(r["positions"] for r in rows)
+        raw = [r for r in predictions if r["domain"] == domain]
+        domains[domain] = dict(requests=len(rows), positions=n,
+                               offset_agreement=[sum(r["correct_by_offset"][h] for r in rows) / n for h in range(cfg["horizon"])],
+                               gate=binary_metrics([p for r in raw for p in r["gate_probabilities"]],
+                                                   [y for r in raw for y in r["gate_labels"]]))
     return {
-        "offset_agreement": [a / b if b else None for a, b in zip(correct, total)],
-        "gate": binary_metrics(gate_probs, labels),
+        "offset_agreement": agreement,
+        "positions_by_offset": total,
+        "gate": gate,
+        "by_domain": domains,
+        "per_request": per_request,
+        "excluded_no_windows": len(paths) - len(per_request),
     }

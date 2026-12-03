@@ -1,6 +1,6 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "routes",
+  "stage": "h2",
   "model": "inkling",
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "assets": [
@@ -46,7 +46,7 @@
     "flush_mib": 256
   },
   "collect": {
-    "max_new_tokens": 32
+    "max_new_tokens": 128
   },
   "h4": {
     "positions_per_request": 32
@@ -125,13 +125,15 @@
     "warmup": 3,
     "repeats": 10
   },
-  "gpu_index": 4,
+  "gpu_index": 0,
   "data": {
-    "prepare_eval": true,
     "domains": [
       "math",
       "code"
     ],
-    "eval_per_domain": 32
+    "train_per_domain": 192
+  },
+  "inputs": {
+    "eval_trace_dir": "/data1/shared/wangbangyuan/runs/987c68fc-eea4-43fa-8ddb-06bd62dd636e/traces"
   }
 }

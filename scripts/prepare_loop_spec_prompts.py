@@ -33,6 +33,7 @@ def main():
     p.add_argument("--train-per-domain", type=int, default=192)
     p.add_argument("--eval-per-domain", type=int, default=32)
     p.add_argument("--only-eval", action="store_true")
+    p.add_argument("--only-train", action="store_true")
     p.add_argument(
         "--domains",
         nargs="+",
@@ -40,14 +41,17 @@ def main():
         default=["math", "code", "dialogue"],
     )
     args = p.parse_args()
+    if args.only_eval and args.only_train:
+        p.error("--only-eval and --only-train are mutually exclusive")
     from datasets import load_dataset
 
     rows = []
     seen = set()
     completed = 0
-    total = len(args.domains) * (1 if args.only_eval else 2)
+    heldout_splits = [True] if args.only_eval else [False] if args.only_train else [False, True]
+    total = len(args.domains) * len(heldout_splits)
     for domain in args.domains:
-        for heldout in [True] if args.only_eval else [False, True]:
+        for heldout in heldout_splits:
             key = (
                 "code_eval"
                 if domain == "code" and heldout

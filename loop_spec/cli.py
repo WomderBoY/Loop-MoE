@@ -34,6 +34,7 @@ def parser():
             "routes",
             "h4",
             "h6",
+            "h2",
             "train",
             "candidates",
             "replay",
@@ -81,6 +82,11 @@ def main(argv=None):
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     trace_dir = Path(args.trace_dir) if args.trace_dir else out / "traces"
+    if stage == "h2":
+        from .h2_pipeline import run
+
+        run(args, cfg)
+        return
     if stage == "routes" and cfg.get("data", {}).get("prepare_eval"):
         import subprocess
         import sys
@@ -146,7 +152,8 @@ def main(argv=None):
                 "revision_status": "unversioned local cache; not asserted pinned",
             }
         )
-        write(out / "provenance.json", metadata)
+        provenance_name = f"provenance-{stage}.json" if cfg["stage"] == "h2" else "provenance.json"
+        write(out / provenance_name, metadata)
         if stage == "h6":
             from .benchmark import benchmark_scheduler
 
@@ -156,10 +163,13 @@ def main(argv=None):
             from .heads import train_heads
 
             summary = train_heads(trace_dir, out / "draft_head.pt", cfg)
+            write(out / "h2.json", summary)
             from .benchmark import benchmark_head
 
+            report("head_timing")
             summary["head_cuda_graph"] = benchmark_head(out / "draft_head.pt", cfg)
             write(out / "h2.json", summary)
+            report("head_timing", 1, head_us=summary["head_cuda_graph"]["median"])
             return
         if stage == "native_baseline":
             from .native_baseline import run

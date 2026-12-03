@@ -1,4 +1,8 @@
-> 当前为 H4 子实验：父运行 `67409af8` 的 H1 数据已保存并冻结父分支。本子实验请求 `return_dict=False` 并将分词输出规范为经校验的整数 token 列表，准备固定 revision 的 32 条 GSM8K test + 32 条 HumanEval，采集完整 loop 轨迹后分析 H4。实际有效请求数与短续写排除会记录，不使用评估样本训练。H6 在独立同级实验运行，H2/H3/H5 暂缓。
+> 当前为 H2 子实验，用户 `msg_f788a664` 已恢复推进 H2/H3/H5，后置 H6 优化。继承 H4 已验证的分词与轨迹路径，保留 H1/H4/H6 已有结果及其冻结分支。H2 第一轮从固定 revision 的 GSM8K train 和 MBPP train 各取192条，仅用于头训练/门控训练/温度校准；沿用 H4 的64条 GSM8K test/HumanEval 请求作独立评估，绝不用于拟合。每条新增轨迹最多128个生成词，头与门控各训练3轮；这是固定小数据预算的试验，低分不能直接否定更大数据或预训练草稿头。
+>
+> 固定入口仍为 `bash scripts/run_experiment.sh`。提交的配置 `stage=h2` 自动准备数据、采集、审计请求隔离、训练、校准、评估及单独计时；采集进程完全退出后才启动训练进程，避免主干 KV/权重与优化器争用显存。`inputs.eval_trace_dir` 指向 H4 的持久轨迹目录。生成 `trace_inputs.json`、`head_request_splits.json`、`draft_head.pt`、`h2_eval_predictions.jsonl`、`h2.json` 和两阶段 provenance；逐请求报告真实进度，保留分域结果。训练和评估中每个预测锚点的输入都与候选生成时的固定上下文窗口相同。
+>
+> H3 随后使用同一草稿源检查 ΔB=0/2/4/full 的保真度；H5 先做共同候选上的接受长度、专家并集与 Oracle 对照。二者均不以 H6 达标为前置条件。完整净加速、防负加速及 Oracle 净收益80%仍需后续真实墙钟和全部开销。官方 DSpark 原始草稿准确率对照尚待单独完成；本次不把随机初始化的小头当作最强草稿基线，也不重新运行 H6。
 
 > 最新进展：用户已于 `msg_a28628a4` 授权恢复 H1/H4/H6。运行 `a64c90b9` 已通过 Python 头文件编译检查并完成权重加载，但 FlashInfer JIT 链接时发现 CUDA wheel 的 `lib/libcudart.so.13` 与其预期的 `lib64/libcudart.so` 布局不一致，尚无假设结果。修复在运行目录 `.deps/cuda13-toolkit` 中建立传统 toolkit 布局及链接别名，指向同一份已锁定库，不改动 wheel 或系统 CUDA；加载模型前增加真正的 CUDA 编译、链接检查，生成的测试程序不执行 GPU 操作。
 
@@ -86,7 +90,7 @@ export IFM_PYTHON="$PWD/.venv-spec-ifm_ouro/bin/python"
 
 ## 5. 运行次序与当前授权范围
 
-2026-12-03 最新安排：先完成 Inkling 的 **H1、H4、H6** 并检查结果；H2、H3、H5 暂缓，不自动接续启动。以下后续阶段命令保留供备查。
+2026-12-03 最新安排：H1/H4/H6 第一轮已完成，用户恢复 H2→H3/H5；H6 优化后置。先读本页顶部本子实验范围，以下旧阶段命令用于单项运行备查。
 
 `toolchain.lock.json` 固定 `libpython3.12-dev_3.12.3-1ubuntu0.18_amd64.deb`（5,683,894 字节）。已在本机以完整下载校验其 SHA256，并检查包内同时包含 `Python.h` 和 multiarch `pyconfig.h`。本机仅做源码/CPU 检查，修复后的 Linux C/CUDA 编译检查与模型运行仍待下次获准启动后执行。服务器运行的是没有 `.git` 的源码快照，元数据现优先使用运行器给定的提交号；手动运行无法读到 Git 时也会静默回退。
 
@@ -163,7 +167,7 @@ uv run --isolated --no-project --with torch --with numpy --with pytest \
   tests/test_loop_spec_replay.py tests/test_loop_spec_preflight.py -q
 ```
 
-GPU 侧尚待验证：固定 wheel 安装、Triton 编译、满专家 mask 的原生一致性、零专家有限/全零输出、真实 token 行对齐、CUDA Graph 捕获、H1–H6 数值，以及原生 DSpark 运行兼容性。所有性能/准确率目标均未在本轮得到实验结果。
+第一轮 H1/H4/H6 已验证固定 wheel 安装、Triton 编译、原生 dtype 的满专家 mask 一致性与零专家输出、真实 token 行对齐以及对应微基准的 CUDA Graph 捕获。H2 的训练/门控数值和头计时由当前子实验验证，H3/H5 随后推进；官方 DSpark 兼容性及完整生产引擎验收仍待完成。已有算子/轨迹证据不替代完整端到端结论。
 
 ## 7. 官方实现依据与后续停止线
 

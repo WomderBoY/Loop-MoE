@@ -1,9 +1,20 @@
-<signal name="future_recall" label="Shallow coverage of later-loop expert union" scale="100" unit="%" digits="1" better="higher" />
-<signal name="shuffled_recall" label="Shuffled-token control coverage" scale="100" unit="%" digits="1" />
-<signal name="marginal_mae" label="Marginal expert-count MAE" digits="3" better="lower" />
-<signal name="marginal_rank" label="Marginal expert rank correlation" digits="3" better="higher" />
-<signal name="requests" label="Collected eval requests" digits="0" />
-<view headline="future_recall requests">
-  <stats of="future_recall shuffled_recall marginal_mae marginal_rank requests" />
-  <text>H4 on 32 pinned GSM8K test and 32 HumanEval prompts. All loops and native experts remain exact. Route overlap is a diagnostic; it is not measured throughput or task accuracy. Short continuation exclusions are recorded.</text>
+<signal name="offset_1" label="Offset 1 trajectory agreement" digits="1" better="higher" scale="100" unit="%" />
+<signal name="offset_2" label="Offset 2 trajectory agreement" digits="1" better="higher" scale="100" unit="%" />
+<signal name="offset_3" label="Offset 3 trajectory agreement" digits="1" better="higher" scale="100" unit="%" />
+<signal name="offset_4" label="Offset 4 trajectory agreement" digits="1" better="higher" scale="100" unit="%" />
+<signal name="teacher_agreement" label="Top1 agreement with full-prefix final logits" digits="1" better="higher" scale="100" unit="%" />
+<signal name="gate_auroc" label="Gate AUROC" digits="3" better="higher" />
+<signal name="gate_ece" label="Gate ECE" digits="3" better="lower" />
+<signal name="gate_brier" label="Gate Brier score" digits="3" better="lower" />
+<signal name="head_us" label="Dense head and gate only" digits="1" better="lower" unit="us" />
+<signal name="head_ce" label="Head training cross entropy" digits="3" better="lower" />
+<signal name="gate_bce" label="Gate training BCE" digits="3" better="lower" />
+<signal name="gate_temperature" label="Held-out temperature" digits="3" />
+<signal name="requests" label="New training-source traces collected" digits="0" />
+<view headline="offset_1 head_ce requests">
+  <stats of="offset_1 offset_2 offset_3 offset_4 gate_auroc gate_ece head_us" />
+  <chart title="Dense head learning" phase="head_train" y="head_ce" ghost="false" />
+  <chart title="Gate learning" phase="gate_train" y="gate_bce" ghost="false" />
+  <stats of="teacher_agreement gate_brier gate_temperature requests" />
+  <text>First fixed-budget H2 pilot: 384 math/code train-source requests, disjoint head/gate/calibration groups, and the unchanged 64 H4 evaluation requests. Randomly initialized two-layer dense head; target backbone frozen. Teacher-trajectory multi-offset agreement is not autoregressive acceptance or end-to-end speedup. Official DSpark raw-accuracy control remains pending. An undefined single-class AUROC remains absent.</text>
 </view>
