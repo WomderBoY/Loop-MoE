@@ -1,0 +1,20 @@
+{
+  "math:train": {
+    "repo": "openai/gsm8k",
+    "config": "main",
+    "revision": "740312add88f781978c0658806c59bc2815b9866",
+    "split": "train",
+    "filename": "main/train-00000-of-00001.parquet",
+    "bytes": 2306545,
+    "sha256": "ea82612ea9582142387730c793eb67d3b12849002bc0b7fa6f8efafa7351419d"
+  },
+  "code_train:train": {
+    "repo": "google-research-datasets/mbpp",
+    "config": "full",
+    "revision": "4bb6404fdc6cacfda99d4ac4205087b89d32030c",
+    "split": "train",
+    "filename": "full/train-00000-of-00001.parquet",
+    "bytes": 87223,
+    "sha256": "09d125ca31edacb7800be8c67c45abff618faf0214ff551291817d06bdb914ae"
+  }
+}

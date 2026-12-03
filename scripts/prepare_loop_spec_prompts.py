@@ -6,6 +6,9 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 SOURCES = {
     "math": ("openai/gsm8k", "main", "740312add88f781978c0658806c59bc2815b9866"),
@@ -43,10 +46,13 @@ def main():
     args = p.parse_args()
     if args.only_eval and args.only_train:
         p.error("--only-eval and --only-train are mutually exclusive")
-    from datasets import load_dataset
+    # File-based loading avoids repository-info API rate limits for pinned H2
+    # train sources. Other domains retain the original streaming loader.
+    from loop_spec.dataset_files import locked_rows
 
     rows = []
     seen = set()
+    used_files = {}
     completed = 0
     heldout_splits = [True] if args.only_eval else [False] if args.only_train else [False, True]
     total = len(args.domains) * len(heldout_splits)
@@ -65,9 +71,13 @@ def main():
                 if domain == "dialogue"
                 else ("test" if heldout else "train")
             )
-            stream = load_dataset(
-                repo, name, split=split, revision=revision, streaming=True
-            )
+            stream, file_record = locked_rows(key, repo, name, revision, split)
+            if file_record is not None:
+                used_files[f"{key}:{split}"] = file_record
+            if stream is None:
+                from datasets import load_dataset
+
+                stream = load_dataset(repo, name, split=split, revision=revision, streaming=True)
             count = args.eval_per_domain if heldout else args.train_per_domain
             done = 0
             for index, item in enumerate(stream):
@@ -102,9 +112,8 @@ def main():
                         prompt=prompt,
                         format="raw" if domain == "code" and heldout else "chat",
                         split=assigned,
-                        source=dict(
-                            repo=repo, revision=revision, split=split, index=index
-                        ),
+                        source=dict(repo=repo, revision=revision, split=split, index=index,
+                                    **({"filename": file_record["filename"], "sha256": file_record["sha256"]} if file_record else {})),
                     )
                 )
                 done += 1
@@ -131,6 +140,7 @@ def main():
         json.dumps(
             dict(
                 sources=SOURCES,
+                locked_files=used_files,
                 note="Training/gate calibration use train splits only. GSM8K test and HumanEval are eval-only. No benchmark code is executed.",
             ),
             indent=2,
