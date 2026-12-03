@@ -71,6 +71,41 @@ class DeviceGuardTests(unittest.TestCase):
                     raise ValueError("simulated failure")
             fake.release.assert_called_once()
 
+    def test_automatic_selection_skips_busy_gpu_and_respects_visibility(self):
+        busy = GPUStatus(0, "GPU-busy", "PRO5000", 8000, 73415, 100, [999])
+        free = GPUStatus(4, "GPU-free", "PRO5000", 0, 73415, 0, [])
+        lock = MagicMock()
+        lock.try_acquire.return_value = True
+        with (
+            patch("loop_spec.preflight.platform.system", return_value="Linux"),
+            patch("loop_research.gpu_utils.query_gpus", return_value=[busy, free]),
+            patch("loop_research.gpu_utils.GPULock", return_value=lock) as locks,
+            patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0,4"}, clear=True),
+        ):
+            with reserve_gpu({"gpu_index": None, "min_vram_mib": 32000}) as info:
+                self.assertEqual(info["index"], 4)
+                self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "GPU-free")
+            locks.assert_called_once_with(4)
+            lock.release.assert_called_once()
+
+    def test_automatic_selection_rechecks_after_lock_and_skips_newly_busy_gpu(self):
+        free0 = GPUStatus(0, "GPU-0", "PRO5000", 0, 73415, 0, [])
+        busy0 = GPUStatus(0, "GPU-0", "PRO5000", 8000, 73415, 100, [99])
+        free4 = GPUStatus(4, "GPU-4", "PRO5000", 0, 73415, 0, [])
+        locks = [MagicMock(), MagicMock()]
+        for lock in locks:
+            lock.try_acquire.return_value = True
+        with (
+            patch("loop_spec.preflight.platform.system", return_value="Linux"),
+            patch("loop_research.gpu_utils.query_gpus", side_effect=[[free0, free4], [busy0, free4], [busy0, free4]]),
+            patch("loop_research.gpu_utils.GPULock", side_effect=locks),
+            patch.dict(os.environ, {}, clear=True),
+        ):
+            with reserve_gpu({"gpu_index": None}) as info:
+                self.assertEqual(info["index"], 4)
+            for lock in locks:
+                lock.release.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

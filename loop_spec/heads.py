@@ -105,7 +105,7 @@ def _windows(path, cfg, device):
         yield x, targets, teacher, 0
 
 
-def train_heads(trace_dir, output, cfg):
+def train_heads(trace_dir, output, cfg, *, device="cuda"):
     from .head_data import request_groups
 
     torch.manual_seed(cfg["seed"])
@@ -138,7 +138,7 @@ def train_heads(trace_dir, output, cfg):
         _report("head_audit", done, len(audit_paths))
         del meta_data
     print(json.dumps({"head_data_requests": {k: len(v) for k, v in groups.items()}, "initialization": "random dense head; backbone frozen"}), flush=True)
-    head = DraftHead(first["features"].shape[-1], first["vocab_size"], hc).cuda()
+    head = DraftHead(first["features"].shape[-1], first["vocab_size"], hc).to(device)
     feature_kind = first["feature_kind"]
     del first
     optimizer = torch.optim.AdamW(
@@ -153,7 +153,7 @@ def train_heads(trace_dir, output, cfg):
         for completed, index in enumerate(order, 1):
             path = train[index]
             request_losses = []
-            for x, targets, _, _ in _windows(path, hc, "cuda"):
+            for x, targets, _, _ in _windows(path, hc, device):
                 logits, _ = head(x, last_only=True)
                 logits = logits[:, 0]
                 loss = nn.functional.cross_entropy(
@@ -187,7 +187,7 @@ def train_heads(trace_dir, output, cfg):
     for epoch in range(hc["gate_epochs"]):
         for completed, path in enumerate(gate_train, 1):
             losses = []
-            for x, _, teacher, _ in _windows(path, hc, "cuda"):
+            for x, _, teacher, _ in _windows(path, hc, device):
                 with torch.no_grad():
                     logits, state = head(x, last_only=True)
                     logits, state = logits[:, 0, 0], state[:, 0, 0]
@@ -209,7 +209,7 @@ def train_heads(trace_dir, output, cfg):
     _report("gate_calibration", 0, len(gate_calib))
     with torch.no_grad():
         for completed, path in enumerate(gate_calib, 1):
-            for x, _, teacher, _ in _windows(path, hc, "cuda"):
+            for x, _, teacher, _ in _windows(path, hc, device):
                 logits, state = head(x, last_only=True)
                 logits, state = logits[:, 0, 0], state[:, 0, 0]
                 # Calibrate the same top-1 candidate distribution used in H2 eval.
@@ -221,13 +221,13 @@ def train_heads(trace_dir, output, cfg):
     if not gate_logits:
         raise ValueError("No gate calibration windows")
     g, y = torch.cat(gate_logits), torch.cat(gate_labels)
-    temps = torch.logspace(-1, 1, 81, device="cuda")
+    temps = torch.logspace(-1, 1, 81, device=device)
     loss = nn.functional.binary_cross_entropy_with_logits(
         g[None, :] / temps[:, None], y[None, :].expand(len(temps), -1), reduction="none"
     ).mean(-1)
     head.gate_temperature.copy_(temps[loss.argmin()])
     _report("gate_calibration", len(gate_calib), len(gate_calib), gate_temperature=float(head.gate_temperature))
-    summary = evaluate_heads(head, evaluate, hc, output=Path(output).with_name("h2_eval_predictions.jsonl"))
+    summary = evaluate_heads(head, evaluate, hc, output=Path(output).with_name("h2_eval_predictions.jsonl"), device=device)
     summary.update(
         parameter_count=sum(p.numel() for p in head.parameters()),
         train_requests=len(train),
@@ -261,7 +261,7 @@ def train_heads(trace_dir, output, cfg):
 
 
 @torch.inference_mode()
-def evaluate_heads(head, paths, cfg, *, output=None):
+def evaluate_heads(head, paths, cfg, *, output=None, device="cuda"):
     labels, gate_probs = [], []
     correct, total = [0] * cfg["horizon"], [0] * cfg["horizon"]
     per_request = []
@@ -271,7 +271,7 @@ def evaluate_heads(head, paths, cfg, *, output=None):
         meta = json.loads(path.with_suffix(".json").read_text())
         req_labels, req_probs = [], []
         req_correct, req_total = [0] * cfg["horizon"], 0
-        for x, targets, teacher, _ in _windows(path, cfg, "cuda"):
+        for x, targets, teacher, _ in _windows(path, cfg, device):
             logits, state = head(x, last_only=True)
             logits, state = logits[:, 0], state[:, 0]
             pred = logits.argmax(-1)

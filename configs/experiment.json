@@ -125,7 +125,7 @@
     "warmup": 3,
     "repeats": 10
   },
-  "gpu_index": 0,
+  "gpu_index": null,
   "data": {
     "domains": [
       "math",
@@ -135,5 +135,8 @@
   },
   "inputs": {
     "eval_trace_dir": "/data1/shared/wangbangyuan/runs/987c68fc-eea4-43fa-8ddb-06bd62dd636e/traces"
+  },
+  "readiness": {
+    "eval_requests": 64
   }
 }

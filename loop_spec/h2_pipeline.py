@@ -47,6 +47,13 @@ def run(args, cfg):
         if row["split"] not in {"train", "calibration"} or group in fingerprints:
             raise ValueError("Training prompts overlap held-out evaluation or repeat another request")
         fingerprints.add(group)
+    from .readiness import check
+
+    readiness = check(
+        cfg, args.model_dir, prompts, tensor_checks=True, head_check=True,
+        progress=lambda done, total: report("readiness", done, total),
+    )
+    write(out / "readiness.json", readiness)
     write(out / "trace_inputs.json", {
         "training_prompts_sha256": hashlib.sha256(prompts.read_bytes()).hexdigest(),
         "new_requests": len(rows),

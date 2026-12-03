@@ -5,6 +5,20 @@
 > H3 随后使用同一草稿源检查 ΔB=0/2/4/full 的保真度；H5 先做共同候选上的接受长度、专家并集与 Oracle 对照。二者均不以 H6 达标为前置条件。完整净加速、防负加速及 Oracle 净收益80%仍需后续真实墙钟和全部开销。官方 DSpark 原始草稿准确率对照尚待单独完成；本次不把随机初始化的小头当作最强草稿基线，也不重新运行 H6。
 >
 > H2 首次运行在数据准备阶段遇到镜像站元数据 API 的429限流，未加载模型。修复仅改变下载方式：`configs/loop_spec/data.lock.json` 固定同一 revision 下的两份训练 Parquet 文件及官方 LFS SHA256/字节数，直接读取 resolver 链接并以 PyArrow 本地解析，不再进行 Hub 仓库发现。下载有原子缓存、哈希校验和遵守 Retry-After 的重试；镜像不可用时回退官方文件链接。保持样本顺序、训练/校准划分算法和原64条评估请求不变；不调整任何共享限流或账号设置。
+>
+> 用户 `msg_3e9e7074` 授权有空闲卡就启动；当前 `gpu_index=null` 表示自动挑选完全空闲且满足显存要求的卡，保留 `CUDA_VISIBLE_DEVICES` / `LOOP_GPU_INDEX` 的显式限制及加锁后的二次占用检查，不再仅绑定GPU0。GPU3/5/6/7等已占用卡不会被使用。
+>
+> 加载主干之前增加 CPU 启动预检：检查非空权重分片及 Safetensors 头、全部64条评估轨迹的轴/标签/词表、384条新请求的划分与互斥性和输出可写性；同时在服务器 CPU 上用极小合成张量串起实际的草稿头训练、门控校准、评估和检查点读回。合成检查的临时文件和分数全部丢弃，不进入实验图表；不使用目标权重或 CUDA，本机 Mac 禁止执行其中的训练检查。成功记录 `readiness.json`，失败在昂贵采集之前暴露，不能替代真实 GPU 内核与显存验收。
+
+独立输入预检可以在服务器无空闲GPU时执行（输入文件先用本仓库数据准备脚本生成；路径按实际输出填写）：
+
+```bash
+.venv-spec-inkling/bin/python -m loop_spec.readiness \
+  --config configs/experiment.json \
+  --model-dir /data1/shared/wangbangyuan/hf_models \
+  --prompts /path/to/training_prompts.jsonl \
+  --tensor-checks --exercise-head --output /path/to/readiness.json
+```
 
 > 最新进展：用户已于 `msg_a28628a4` 授权恢复 H1/H4/H6。运行 `a64c90b9` 已通过 Python 头文件编译检查并完成权重加载，但 FlashInfer JIT 链接时发现 CUDA wheel 的 `lib/libcudart.so.13` 与其预期的 `lib64/libcudart.so` 布局不一致，尚无假设结果。修复在运行目录 `.deps/cuda13-toolkit` 中建立传统 toolkit 布局及链接别名，指向同一份已锁定库，不改动 wheel 或系统 CUDA；加载模型前增加真正的 CUDA 编译、链接检查，生成的测试程序不执行 GPU 操作。
 
