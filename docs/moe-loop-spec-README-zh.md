@@ -1,4 +1,6 @@
-> 最新环境修复（待确认后重启）：镜像运行已安装全部 205 个依赖并完成权重加载，但在 Triton 编译驱动时因系统缺少 `Python.h` 退出，尚无 H1/H4/H6 数值。启动脚本现会检查 Python C 头文件；Ubuntu 24.04 x86_64 缺失时，从固定版本、固定 SHA256 的官方 Ubuntu 开发包中解压到运行目录的 `.deps`，通过 `CPATH` 使用，不修改系统 Python。还会把已锁定 NVIDIA wheel 中的 CUDA 编译器和环境内 Ninja 加入 PATH，在加载权重前检查工具链。依赖版本锁保持不变。
+> 最新进展：用户已于 `msg_a28628a4` 授权恢复 H1/H4/H6。运行 `a64c90b9` 已通过 Python 头文件编译检查并完成权重加载，但 FlashInfer JIT 链接时发现 CUDA wheel 的 `lib/libcudart.so.13` 与其预期的 `lib64/libcudart.so` 布局不一致，尚无假设结果。修复在运行目录 `.deps/cuda13-toolkit` 中建立传统 toolkit 布局及链接别名，指向同一份已锁定库，不改动 wheel 或系统 CUDA；加载模型前增加真正的 CUDA 编译、链接检查，生成的测试程序不执行 GPU 操作。
+
+> Python 头文件修复保留：Ubuntu 24.04 x86_64 缺少 `Python.h` 时，从固定版本、固定 SHA256 的官方 Ubuntu 开发包中解压到运行目录 `.deps`，通过 `CPATH` 使用。CUDA 编译器、Ninja 和私有库路径由运行入口显式导入；全部 205 个 Python 依赖版本锁保持不变。
 
 > 首次启动修正：原 transformers 5.25.0 与 vLLM 的 `<5.25.0` 约束冲突。已改为 5.24.1，并在重启前完整解析 Linux x86_64/Python 3.12 依赖，提交 `requirements-loop-spec-inkling.lock.txt`；安装后执行依赖一致性检查。该次失败发生在环境初始化，未产生模型结果。
 
