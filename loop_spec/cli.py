@@ -128,7 +128,13 @@ def main(argv=None):
         if stage == "h6":
             from .benchmark import benchmark_scheduler
 
-            write(out / "h6.json", benchmark_scheduler(cfg, PROFILES[cfg["model"]]))
+            total = len(cfg["node_buckets"])
+            report("h6", total=total)
+            scheduling = benchmark_scheduler(cfg, PROFILES[cfg["model"]])
+            write(out / "h6.json", scheduling)
+            report(
+                "h6", total, total, scheduler_us=max(s["median"] for s in scheduling)
+            )
             return
         if stage == "train":
             from .heads import train_heads

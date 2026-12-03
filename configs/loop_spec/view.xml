@@ -1,8 +1,11 @@
-<signal name="union_ratio" label="MoE latency max/min at fixed token count" digits="3" />
-<signal name="future_recall" label="Shallow coverage of future expert union" scale="100" unit="%" digits="1" better="higher" />
-<signal name="scheduler_us" label="Scheduler and mask median" unit="us" digits="2" better="lower" />
-<signal name="requests" label="Collected requests" digits="0" />
-<view headline="union_ratio future_recall scheduler_us">
-  <text>Inkling is primary; IFM is auxiliary. Hypothesis probes only. Expert counts and offline cost models are not end-to-end speedup. The user authorized Stage 0 on pku_pro5000 on 2026-12-03; one idle GPU, with repeated occupancy checks.</text>
-  <stats of="union_ratio future_recall scheduler_us requests" />
+<signal name="bucket" label="Candidate bucket" digits="0" />
+<signal name="scheduler_us" label="Closure + admission + mask" unit="us" digits="2" better="lower" />
+<signal name="iqr_us" label="Timing IQR" unit="us" digits="2" />
+<signal name="threshold_us" label="Planned budget" unit="us" digits="0" />
+<view headline="scheduler_us">
+  <chart from="buckets" ghost="false" title="H6 tensor scheduling cost by candidate bucket">
+    <series x="bucket" y="scheduler_us" label="Measured median" ghost="false" />
+    <series x="bucket" y="threshold_us" label="150 us target" ghost="false" />
+  </chart>
+  <text>Standalone CUDA Graph timing, 48 logical visits and prefix512. Final headline is the maximum bucket median. Excludes candidate extraction, model execution, and KV/conv rollback. Above-budget results are retained.</text>
 </view>

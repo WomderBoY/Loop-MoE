@@ -160,6 +160,8 @@ def benchmark_union(adapter, cfg):
 
 
 def benchmark_scheduler(cfg, profile):
+    import json
+
     from .tensor_ops import ancestor_matrix, attention_mask, select_tensor
 
     results = []
@@ -195,6 +197,34 @@ def benchmark_scheduler(cfg, profile):
                 threshold_us=150,
                 pass_median=measured[str(bucket)]["median"] < 150,
             )
+        )
+        print(
+            "::orx:: "
+            + json.dumps(
+                dict(
+                    row="buckets",
+                    m=dict(
+                        bucket=bucket,
+                        scheduler_us=results[-1]["median"],
+                        iqr_us=results[-1]["iqr"],
+                        threshold_us=150,
+                    ),
+                )
+            ),
+            flush=True,
+        )
+        print(
+            "::orx:: "
+            + json.dumps(
+                dict(
+                    phase="h6",
+                    step=len(results),
+                    of=len(cfg["node_buckets"]),
+                    unit="buckets",
+                    m=dict(scheduler_us=results[-1]["median"]),
+                )
+            ),
+            flush=True,
         )
     return results
 
