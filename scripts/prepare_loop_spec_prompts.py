@@ -32,13 +32,22 @@ def main():
     p.add_argument("--output", default="runs/loop-spec-data/prompts.jsonl")
     p.add_argument("--train-per-domain", type=int, default=192)
     p.add_argument("--eval-per-domain", type=int, default=32)
+    p.add_argument("--only-eval", action="store_true")
+    p.add_argument(
+        "--domains",
+        nargs="+",
+        choices=["math", "code", "dialogue"],
+        default=["math", "code", "dialogue"],
+    )
     args = p.parse_args()
     from datasets import load_dataset
 
     rows = []
     seen = set()
-    for domain in ["math", "code", "dialogue"]:
-        for heldout in [False, True]:
+    completed = 0
+    total = len(args.domains) * (1 if args.only_eval else 2)
+    for domain in args.domains:
+        for heldout in [True] if args.only_eval else [False, True]:
             key = (
                 "code_eval"
                 if domain == "code" and heldout
@@ -101,6 +110,14 @@ def main():
                 raise RuntimeError(
                     f"Only {done} usable rows from {repo}:{split}, requested {count}"
                 )
+            completed += 1
+            print(
+                "::orx:: "
+                + json.dumps(
+                    dict(phase="data", step=completed, of=total, unit="sources")
+                ),
+                flush=True,
+            )
     path = Path(args.output)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("x") as fp:

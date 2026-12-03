@@ -1,6 +1,6 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "stage0",
+  "stage": "routes",
   "model": "inkling",
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "assets": [
@@ -125,5 +125,13 @@
     "warmup": 3,
     "repeats": 10
   },
-  "gpu_index": 4
+  "gpu_index": 4,
+  "data": {
+    "prepare_eval": true,
+    "domains": [
+      "math",
+      "code"
+    ],
+    "eval_per_domain": 32
+  }
 }

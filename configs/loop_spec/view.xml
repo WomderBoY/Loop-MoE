@@ -1,8 +1,9 @@
-<signal name="union_ratio" label="MoE latency max/min at fixed token count" digits="3" />
-<signal name="future_recall" label="Shallow coverage of future expert union" scale="100" unit="%" digits="1" better="higher" />
-<signal name="scheduler_us" label="Scheduler and mask median" unit="us" digits="2" better="lower" />
-<signal name="requests" label="Collected requests" digits="0" />
-<view headline="union_ratio future_recall scheduler_us">
-  <text>Inkling is primary; IFM is auxiliary. Hypothesis probes only. Expert counts and offline cost models are not end-to-end speedup. The user authorized Stage 0 on pku_pro5000 on 2026-12-03; one idle GPU, with repeated occupancy checks.</text>
-  <stats of="union_ratio future_recall scheduler_us requests" />
+<signal name="future_recall" label="Shallow coverage of later-loop expert union" scale="100" unit="%" digits="1" better="higher" />
+<signal name="shuffled_recall" label="Shuffled-token control coverage" scale="100" unit="%" digits="1" />
+<signal name="marginal_mae" label="Marginal expert-count MAE" digits="3" better="lower" />
+<signal name="marginal_rank" label="Marginal expert rank correlation" digits="3" better="higher" />
+<signal name="requests" label="Collected eval requests" digits="0" />
+<view headline="future_recall requests">
+  <stats of="future_recall shuffled_recall marginal_mae marginal_rank requests" />
+  <text>H4 on 32 pinned GSM8K test and 32 HumanEval prompts. All loops and native experts remain exact. Route overlap is a diagnostic; it is not measured throughput or task accuracy. Short continuation exclusions are recorded.</text>
 </view>

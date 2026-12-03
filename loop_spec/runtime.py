@@ -66,26 +66,23 @@ class Inkling:
         self._benchmark_x = {}
 
     def encode(self, text):
-        return self.tokenizer.encode(text, add_special_tokens=True)
+        from .tokenization import token_ids
+
+        return token_ids(
+            self.tokenizer.encode(text, add_special_tokens=True), vocab_size=self.vocab
+        )
 
     def encode_prompt(self, row):
-        if row.get("messages"):
-            return self.tokenizer.apply_chat_template(
-                row["messages"], tokenize=True, add_generation_prompt=True
-            )
-        if row.get("format", "chat") == "raw":
-            return self.encode(row["prompt"])
-        return self.tokenizer.apply_chat_template(
-            [{"role": "user", "content": row["prompt"]}],
-            tokenize=True,
-            add_generation_prompt=True,
-        )
+        from .tokenization import encode_prompt
+
+        return encode_prompt(self.tokenizer, row, vocab_size=self.vocab)
 
     def generate(self, ids, count):
         from vllm import SamplingParams
+        from .tokenization import token_ids
 
         out = self.llm.generate(
-            [{"prompt_token_ids": ids}],
+            [{"prompt_token_ids": token_ids(ids, vocab_size=self.vocab)}],
             SamplingParams(temperature=0, max_tokens=count),
             use_tqdm=False,
         )

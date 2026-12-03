@@ -1,3 +1,5 @@
+> 当前为 H4 子实验：父运行 `67409af8` 的 H1 数据已保存并冻结父分支。本子实验请求 `return_dict=False` 并将分词输出规范为经校验的整数 token 列表，准备固定 revision 的 32 条 GSM8K test + 32 条 HumanEval，采集完整 loop 轨迹后分析 H4。实际有效请求数与短续写排除会记录，不使用评估样本训练。H6 在独立同级实验运行，H2/H3/H5 暂缓。
+
 > 最新进展：用户已于 `msg_a28628a4` 授权恢复 H1/H4/H6。运行 `a64c90b9` 已通过 Python 头文件编译检查并完成权重加载，但 FlashInfer JIT 链接时发现 CUDA wheel 的 `lib/libcudart.so.13` 与其预期的 `lib64/libcudart.so` 布局不一致，尚无假设结果。修复在运行目录 `.deps/cuda13-toolkit` 中建立传统 toolkit 布局及链接别名，指向同一份已锁定库，不改动 wheel 或系统 CUDA；加载模型前增加真正的 CUDA 编译、链接检查，生成的测试程序不执行 GPU 操作。
 
 > Python 头文件修复保留：Ubuntu 24.04 x86_64 缺少 `Python.h` 时，从固定版本、固定 SHA256 的官方 Ubuntu 开发包中解压到运行目录 `.deps`，通过 `CPATH` 使用。CUDA 编译器、Ninja 和私有库路径由运行入口显式导入；全部 205 个 Python 依赖版本锁保持不变。

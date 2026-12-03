@@ -31,6 +31,7 @@ def parser():
             "stage0",
             "h1",
             "collect",
+            "routes",
             "h4",
             "h6",
             "train",
@@ -80,6 +81,27 @@ def main(argv=None):
     out = Path(args.out_dir)
     out.mkdir(parents=True, exist_ok=True)
     trace_dir = Path(args.trace_dir) if args.trace_dir else out / "traces"
+    if stage == "routes" and cfg.get("data", {}).get("prepare_eval"):
+        import subprocess
+        import sys
+
+        dataset = cfg["data"]
+        report("data", total=len(dataset["domains"]))
+        args.prompts = str(out / "prompts.jsonl")
+        subprocess.run(
+            [
+                sys.executable,
+                "scripts/prepare_loop_spec_prompts.py",
+                "--only-eval",
+                "--domains",
+                *dataset["domains"],
+                "--eval-per-domain",
+                str(dataset["eval_per_domain"]),
+                "--output",
+                args.prompts,
+            ],
+            check=True,
+        )
     if stage == "replay":
         if not args.events or not args.costs:
             raise ValueError(
@@ -160,7 +182,7 @@ def main(argv=None):
             report("h1")
             write(out / "route_parity.json", adapter.verify_route())
             write(out / "h1.json", benchmark_union(adapter, cfg))
-        if stage in ["stage0", "collect"]:
+        if stage in ["stage0", "collect", "routes"]:
             from .probes import collect
 
             report("collect")
@@ -168,14 +190,22 @@ def main(argv=None):
                 out / "collection.json",
                 collect(adapter, args.prompts or cfg["prompts"], trace_dir, cfg),
             )
-        if stage == "stage0":
+        if stage in ["stage0", "routes"]:
             from .probes import route_prediction
-            from .benchmark import benchmark_scheduler
 
             report("h4")
             prediction = route_prediction(trace_dir, cfg)
             write(out / "h4.json", prediction)
-            report("h4", 1, future_recall=prediction["future_union_recall"]["median"])
+            metrics = dict(
+                future_recall=prediction["future_union_recall"]["median"],
+                shuffled_recall=prediction["shuffled_token_control"]["median"],
+                marginal_mae=prediction["marginal_expert_mae"],
+                marginal_rank=prediction["marginal_rank_correlation"],
+            )
+            report("h4", 1, **{k: v for k, v in metrics.items() if v is not None})
+        if stage == "stage0":
+            from .benchmark import benchmark_scheduler
+
             report("h6")
             scheduling = benchmark_scheduler(cfg, PROFILES[cfg["model"]])
             write(out / "h6.json", scheduling)

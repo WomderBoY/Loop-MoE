@@ -6,33 +6,32 @@
       "unit": "env"
     },
     {
+      "phase": "data",
+      "of": 2,
+      "unit": "sources"
+    },
+    {
       "phase": "load_model",
       "of": 1,
       "unit": "model"
     },
     {
-      "phase": "h1"
-    },
-    {
-      "phase": "collect"
+      "phase": "collect",
+      "of": 64,
+      "unit": "requests"
     },
     {
       "phase": "h4",
       "of": 1,
       "unit": "analysis"
-    },
-    {
-      "phase": "h6",
-      "of": 1,
-      "unit": "analysis"
     }
   ],
   "brief": {
-    "question": "Stage 0 Inkling feasibility: does fixed-M expert union affect native fused-layer latency, can shallow routes predict later loops, and is tensor admission/mask overhead small?",
-    "healthy": "Setup checks private Python headers, installs the same dependency lock, and exposes pip CUDA13 through a private traditional toolkit layout with lib64 and unversioned linker aliases. It checks nvcc/Ninja and compiles plus links a real CUDA program without executing it before importing vLLM. Model loading/JIT has its own load_model stage. Native route parity must pass before H1, plumbing traces, H4 and H6. No head training.",
-    "noise": "Fresh isolated Python3.12 setup installs a committed Linux dependency lock, preferring Tsinghua PyPI (8 concurrent downloads), falling back to official PyPI only for versions absent from the mirror, plus a pinned official 213MB vLLM wheel. The previous attempt resolved all 205 dependencies but official PyPI transfers were slow; Tsinghua served the identical-hash torch wheel much faster in a bounded sample. Dependency versions remain unchanged. One minute of quiet setup alone is not a failure; check live network activity before calling a stall.",
-    "worth_a_flag": "Header checksum or compiler-check failure, dependency/install error, >=10 minutes of silent setup requiring a fresh network/I/O check, loss of GPU 4 availability, native route mismatch, NaN/zero-expert failure, CUDA OOM, or graph capture failure.",
-    "decided": "User msg_a28628a4 authorized resuming H1/H4/H6. The first attempt after that confirmation, a64c90b9, passed Python-header compilation, installed dependencies and loaded weights but FlashInfer JIT linking failed: pip CUDA13 has lib/libcudart.so.13 while the linker expects lib64/libcudart.so. Repair 1 adds a private toolkit overlay and an actual CUDA compile/link preflight, preserving all 205 package pins and native kernels. If this repair also answers nothing, ask before a further relaunch. H2/H3/H5 remain deferred; keep native-route parity strict and never claim speedup from counts."
+    "question": "H4: do first-loop routes predict later-loop expert unions on64 pinned GSM8K/HumanEval requests?",
+    "healthy": "Reuse the parent verified CUDA environment. Prepare pinned eval-only32 GSM8K test and32 HumanEval prompts, collect frozen full-loop trajectories with validated integer IDs, and report held-out coverage, shuffled control and marginal rank correlation. No H1 rerun or head training; record any short-continuation exclusions.",
+    "noise": "First-use model and JIT initialization can be quiet. Transformers5.24 apply_chat_template defaults to return_dict=True; this child explicitly requests return_dict=False and validates mappings/lists to fix the parent collection-entry error.",
+    "worth_a_flag": "Token ID type/range failure, empty or misaligned traces, missing logical visits, model/runtime error, occupied GPU4, OOM or >=10min with no real activity. Low route recall is a result, not a run failure.",
+    "decided": "Parent563fc81 answered H1 and is frozen. This child completes H4 under user msg_a28628a4, using the plan required GSM8K/HumanEval eval samples rather than treating plumbing prompts as benchmark evidence. H6 is independent on a sibling. Full-loop/native experts remain exact; H2/H3/H5 deferred."
   },
   "watch": {
     "minGapS": 300,
