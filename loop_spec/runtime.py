@@ -197,6 +197,10 @@ class Inkling:
             output = native(i, pass_idx, *args, **kwargs)
             if i == self.profile["end"] - 1:
                 feat = _first_tensor(output[1])
+                # The pinned native conv_mix returns (queries, tokens, hidden).
+                # Retain the first query stream, matching the list-output case.
+                if feat.ndim == 3:
+                    feat = feat[0]
                 if feat.shape != (expected, self.hidden):
                     raise RuntimeError(
                         f"Unchunked feature alignment failed: {feat.shape}, expected T={expected}"
@@ -310,7 +314,7 @@ class Inkling:
             "final_top1": torch.cat(final_top1),
             "topology": self.topo,
             "screen": screen,
-            "feature_kind": "next-sublayer-mix-after-core-pass",
+            "feature_kind": "first-query-next-sublayer-mix-after-core-pass",
         }
 
     def next_logits(self, ids):
