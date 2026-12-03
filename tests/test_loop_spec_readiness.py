@@ -1,11 +1,14 @@
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
+from contextlib import redirect_stderr
 
-from loop_spec.readiness import check, exercise_head
+from loop_spec.readiness import check, exercise_head, _exercise_head_worker
 
 
 def group_for(prompt):
@@ -80,6 +83,48 @@ class ReadinessTests(unittest.TestCase):
     def test_synthetic_head_training_can_never_run_on_mac(self):
         with patch("loop_spec.readiness.platform.system", return_value="Darwin"):
             with self.assertRaisesRegex(RuntimeError, "server-only"):
+                exercise_head()
+
+    def test_cpu_check_runs_in_a_fresh_masked_worker_without_changing_parent(self):
+        result = dict(status="passed", cuda_visible_devices="", cuda_available=False, cuda_initialized=False)
+        with (
+            patch("loop_spec.readiness.platform.system", return_value="Linux"),
+            patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-real-training"}, clear=True),
+            patch("loop_spec.readiness.subprocess.run", return_value=Mock(returncode=0, stdout=json.dumps(result))) as run,
+        ):
+            self.assertEqual(exercise_head(), result)
+            command = run.call_args.args[0]
+            self.assertEqual(command[-1], "--exercise-head-worker")
+            self.assertEqual(run.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "")
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "GPU-real-training")
+
+    def test_worker_rejects_visible_gpu_before_importing_torch(self):
+        with (
+            patch("loop_spec.readiness.platform.system", return_value="Linux"),
+            patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "GPU-visible"}, clear=True),
+            patch.dict("sys.modules", {"torch": None}),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "hidden before importing Torch"):
+                _exercise_head_worker()
+
+    def test_worker_failure_preserves_the_underlying_diagnostic(self):
+        errors = io.StringIO()
+        with (
+            patch("loop_spec.readiness.platform.system", return_value="Linux"),
+            patch("loop_spec.readiness.subprocess.run", return_value=Mock(returncode=1, stderr="worker sentinel traceback\n")),
+            redirect_stderr(errors),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "functional check failed"):
+                exercise_head()
+        self.assertIn("worker sentinel traceback", errors.getvalue())
+
+    def test_worker_cannot_claim_success_with_initialized_cuda(self):
+        result = dict(status="passed", cuda_visible_devices="", cuda_available=False, cuda_initialized=True)
+        with (
+            patch("loop_spec.readiness.platform.system", return_value="Linux"),
+            patch("loop_spec.readiness.subprocess.run", return_value=Mock(returncode=0, stdout=json.dumps(result))),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "certify GPU isolation"):
                 exercise_head()
 
 

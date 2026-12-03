@@ -9,6 +9,8 @@
 > 用户 `msg_3e9e7074` 授权有空闲卡就启动；当前 `gpu_index=null` 表示自动挑选完全空闲且满足显存要求的卡，保留 `CUDA_VISIBLE_DEVICES` / `LOOP_GPU_INDEX` 的显式限制及加锁后的二次占用检查，不再仅绑定GPU0。GPU3/5/6/7等已占用卡不会被使用。
 >
 > 加载主干之前增加 CPU 启动预检：检查非空权重分片及 Safetensors 头、全部64条评估轨迹的轴/标签/词表、384条新请求的划分与互斥性和输出可写性；同时在服务器 CPU 上用极小合成张量串起实际的草稿头训练、门控校准、评估和检查点读回。合成检查的临时文件和分数全部丢弃，不进入实验图表；不使用目标权重或 CUDA，本机 Mac 禁止执行其中的训练检查。成功记录 `readiness.json`，失败在昂贵采集之前暴露，不能替代真实 GPU 内核与显存验收。
+>
+> CPU 功能检查运行在**全新子进程**，在导入 Torch 之前设置 `CUDA_VISIBLE_DEVICES=""`。固定 Torch2.14 的 AdamW 在 `Optimizer._accelerator_graph_capture_health_check` 中会查询可用加速器当前 stream，即使参数全在CPU上也可能初始化 CUDA；因此仅传 `device="cpu"` 不足以隔离。子进程保留“无可见GPU、无CUDA初始化、所有参数在CPU”的检查并输出证明；父进程和正式训练的GPU可见性不变，不修改已安装的PyTorch，也不删除初始化断言。
 
 独立输入预检可以在服务器无空闲GPU时执行（输入文件先用本仓库数据准备脚本生成；路径按实际输出填写）：
 

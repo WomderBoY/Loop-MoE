@@ -12,13 +12,15 @@ import json
 import io
 import os
 import platform
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 
 from .config import PROFILES, load, topology
 
 
-def exercise_head():
+def _exercise_head_worker():
     """Run a tiny synthetic CPU integration check on Linux, never on the Mac.
 
     Uses the production training/calibration/evaluation functions. Its data,
@@ -27,10 +29,14 @@ def exercise_head():
     """
     if platform.system() != "Linux":
         raise RuntimeError("Synthetic head training checks are server-only; do not run on the Mac")
+    if os.environ.get("CUDA_VISIBLE_DEVICES") != "":
+        raise RuntimeError("CPU head worker requires GPUs hidden before importing Torch")
     import torch
     from .heads import train_heads, load_head
 
     cuda_before = torch.cuda.is_initialized()
+    if cuda_before or torch.cuda.is_available():
+        raise RuntimeError("CPU head worker can see or has initialized a CUDA device")
 
     cfg = dict(seed=17, model="inkling", head=dict(
         width=8, heads=2, depth=1, horizon=2, gate_width=4,
@@ -73,9 +79,42 @@ def exercise_head():
             raise RuntimeError("Synthetic head checkpoint failed to round-trip")
         if not (root / "h2_eval_predictions.jsonl").is_file():
             raise RuntimeError("Synthetic evaluation did not save predictions")
+        if any(parameter.device.type != "cpu" for parameter in head.parameters()):
+            raise RuntimeError("Synthetic head parameters are not all on CPU")
     if torch.cuda.is_initialized() != cuda_before:
         raise RuntimeError("Synthetic CPU check unexpectedly initialized CUDA")
-    return dict(status="passed", scope="synthetic CPU functional check; no scientific scores")
+    return dict(status="passed", cuda_visible_devices=os.environ["CUDA_VISIBLE_DEVICES"],
+                cuda_available=False, cuda_initialized=False, worker_pid=os.getpid(),
+                head_optimizer_updates=summary["head_optimizer_updates"],
+                checkpoint_roundtrip=True,
+                scope="synthetic CPU functional check; no scientific scores")
+
+
+def exercise_head():
+    """Run the CPU check in a fresh interpreter with all GPUs hidden.
+
+    Pinned Torch2.14 AdamW checks the current accelerator stream even for CPU
+    parameters (Optimizer._accelerator_graph_capture_health_check). Supplying
+    device='cpu' alone therefore does not guarantee a context-free process.
+    The mask must be applied before Torch imports, without altering the parent
+    or the subsequent real training process's visible devices.
+    """
+    if platform.system() != "Linux":
+        raise RuntimeError("Synthetic head training checks are server-only; do not run on the Mac")
+    worker_env = dict(os.environ)
+    worker_env.update(CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="1", MKL_NUM_THREADS="1")
+    completed = subprocess.run(
+        [sys.executable, "-m", "loop_spec.readiness", "--exercise-head-worker"],
+        env=worker_env, capture_output=True, text=True, timeout=120,
+    )
+    if completed.returncode:
+        sys.stderr.write(completed.stderr)
+        raise RuntimeError("Isolated CPU head functional check failed; see worker traceback above")
+    result = json.loads(completed.stdout)
+    if (result.get("status") != "passed" or result.get("cuda_visible_devices") != ""
+            or result.get("cuda_available") is not False or result.get("cuda_initialized") is not False):
+        raise RuntimeError("CPU head worker did not certify GPU isolation")
+    return result
 
 
 def check(cfg, model_dir, prompts, *, tensor_checks=False, head_check=False, progress=None):
@@ -202,12 +241,18 @@ def check(cfg, model_dir, prompts, *, tensor_checks=False, head_check=False, pro
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/experiment.json")
-    parser.add_argument("--model-dir", required=True)
-    parser.add_argument("--prompts", required=True)
+    parser.add_argument("--model-dir")
+    parser.add_argument("--prompts")
     parser.add_argument("--tensor-checks", action="store_true")
     parser.add_argument("--exercise-head", action="store_true", help="Tiny synthetic head train/calibrate/eval check; Linux server only")
     parser.add_argument("--output")
+    parser.add_argument("--exercise-head-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.exercise_head_worker:
+        print(json.dumps(_exercise_head_worker()))
+        return
+    if not args.model_dir or not args.prompts:
+        parser.error("--model-dir and --prompts are required for input readiness checks")
     result = check(load(args.config), args.model_dir, args.prompts, tensor_checks=args.tensor_checks, head_check=args.exercise_head)
     output = json.dumps(result, ensure_ascii=False, indent=2) + "\n"
     if args.output:
