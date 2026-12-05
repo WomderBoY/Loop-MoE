@@ -86,6 +86,9 @@ def run_phase1_inkling_e8(cfg: dict[str, Any], model_path: Path, out_dir: Path) 
         "step_idx": 0,
         "cur_committed": [],
         "visit_ids": [],
+        "probe_visit_ids": [],
+        "probe_anchor_ids": [],
+        "probe_seen_shapes": [],
         "pending_top8_ids": None,
         "pending_top8_probs": None,
         "req_meta": None,
@@ -106,9 +109,14 @@ def run_phase1_inkling_e8(cfg: dict[str, Any], model_path: Path, out_dir: Path) 
                     state["visit_ids"].append(ids[0])  # [8] anchor spine
             elif mode == "probe_single":
                 exp_len = state["expected_len"]
-                if exp_len > 0 and x.shape[0] >= exp_len and len(state["visit_ids"]) < n_visits:
+                if len(state["probe_seen_shapes"]) < 4:
+                    state["probe_seen_shapes"].append(int(x.shape[0]))
+                if exp_len > 0 and x.shape[0] >= exp_len and len(state["probe_visit_ids"]) < n_visits:
                     ids = module.routed_expert_ids(x[exp_len - 1 : exp_len].contiguous()).detach().cpu().to(torch.int16)
-                    state["visit_ids"].append(ids[0])  # [8] candidate token at exact last real position
+                    state["probe_visit_ids"].append(ids[0])  # [8] candidate token at exact last real position
+                    if exp_len >= 2 and len(state["probe_anchor_ids"]) < n_visits:
+                        a_ids = module.routed_expert_ids(x[exp_len - 2 : exp_len - 1].contiguous()).detach().cpu().to(torch.int16)
+                        state["probe_anchor_ids"].append(a_ids[0])
         moe_handles.append(layer.mlp.register_forward_hook(_hook))
 
     orig_sample_seq = speculator._sample_sequential
@@ -145,7 +153,11 @@ def run_phase1_inkling_e8(cfg: dict[str, Any], model_path: Path, out_dir: Path) 
     orig_sample = runner.sample
 
     def _wrapped_exec(scheduler_output, *a, **kw):
-        state["visit_ids"] = []
+        # Only reset collect-mode visit buffer per execute_model step;
+        # in probe_single mode, vLLM V1 invokes a trailing empty cleanup execute_model
+        # after max_tokens=1 finishes, which must NOT wipe probe_visit_ids.
+        if state["mode"] == "collect":
+            state["visit_ids"] = []
         return orig_exec(scheduler_output, *a, **kw)
 
     def _wrapped_sample(hidden_states, input_batch, grammar_output):
@@ -204,20 +216,33 @@ def run_phase1_inkling_e8(cfg: dict[str, Any], model_path: Path, out_dir: Path) 
             if len(snapshots) >= max_steps:
                 break
 
-        # Stage 2: Foolproof 1-by-1 candidate routing probe (exact last token x[-1:])
+        # Stage 2: Foolproof 1-by-1 candidate routing probe (exact last token x[expected_len-1])
         targets = snapshots[:max_steps]
         _report("probe_candidates", step=0, total=max(1, len(targets)))
         state["mode"] = "probe_single"
+        anchor_parity_overlaps: list[float] = []
         for si, snap in enumerate(targets, start=1):
             prefix = snap["prefix_ids"]
             c_ids = snap["candidate_ids"]
             c_routes_list = []
             state["expected_len"] = len(prefix) + 1
-            for cid in c_ids:
-                state["visit_ids"] = []
+            for ci, cid in enumerate(c_ids):
+                state["probe_visit_ids"] = []
+                state["probe_anchor_ids"] = []
+                state["probe_seen_shapes"] = []
                 llm.generate([{"prompt_token_ids": prefix + [cid]}], sp_one, use_tqdm=False)
-                if len(state["visit_ids"]) == n_visits:
-                    c_routes_list.append(torch.stack(state["visit_ids"], dim=0).numpy())  # [48, 8]
+                if len(state["probe_visit_ids"]) == n_visits:
+                    c_routes_list.append(torch.stack(state["probe_visit_ids"], dim=0).numpy())  # [48, 8]
+                    if ci == 0 and len(state["probe_anchor_ids"]) == n_visits:
+                        a_arr = torch.stack(state["probe_anchor_ids"], dim=0).numpy()
+                        s_arr = snap["spine_routes"]
+                        ov = [len(set(a_arr[v].tolist()) & set(s_arr[v].tolist())) / 8.0 for v in range(n_visits)]
+                        anchor_parity_overlaps.append(float(np.mean(ov)))
+                elif si == 1 and ci == 0:
+                    raise RuntimeError(
+                        f"E8 probe_single failed on first candidate: expected_len={state['expected_len']}, "
+                        f"got_visits={len(state['probe_visit_ids'])}/{n_visits}, seen_shapes={state['probe_seen_shapes']}"
+                    )
             if len(c_routes_list) == len(c_ids):
                 probes.append(
                     {
@@ -231,7 +256,13 @@ def run_phase1_inkling_e8(cfg: dict[str, Any], model_path: Path, out_dir: Path) 
                     }
                 )
             if si % 8 == 0 or si == len(targets):
-                _report("probe_candidates", step=si, total=max(1, len(targets)), probed_steps=len(probes))
+                _report(
+                    "probe_candidates",
+                    step=si,
+                    total=max(1, len(targets)),
+                    probed_steps=len(probes),
+                    anchor_parity_overlap=(float(np.mean(anchor_parity_overlaps)) if anchor_parity_overlaps else 0.0),
+                )
     finally:
         state["mode"] = None
         for h in moe_handles:
@@ -244,6 +275,9 @@ def run_phase1_inkling_e8(cfg: dict[str, Any], model_path: Path, out_dir: Path) 
 
     _report("analyze", step=0, total=1)
     e8_res = analyze_e8_candidate_variance(probes, topo, seed=seed)
+    e8_res["anchor_parity_overlap_mean"] = (
+        float(np.mean(anchor_parity_overlaps)) if anchor_parity_overlaps else None
+    )
     (out_dir / "e8_part2_inkling.json").write_text(json.dumps(e8_res, ensure_ascii=False, indent=2) + "\n")
 
     core = e8_res["by_region"].get("core", {})
