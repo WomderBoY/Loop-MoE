@@ -511,28 +511,35 @@ def run_phase1_e1(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict[
     total_workers = len(modes) + 1
     _report("e1_workers", step=0, total=total_workers)
 
+    resume_dir_raw = e1_cfg.get("resume_workers_from_dir")
+    resume_dir = Path(os.path.expandvars(str(resume_dir_raw))) if resume_dir_raw else None
     worker_outputs: dict[str, dict[str, Any]] = {}
     for idx, mode in enumerate(modes, start=1):
         out_path = out_dir / f"e1_worker_{mode}.json"
-        print(f"[phase1-e1] Launching clean worker {idx}/{len(modes)}: mode={mode}", flush=True)
-        subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "loop_spec.phase1.inkling_e1",
-                "--worker",
-                "wallclock",
-                "--mode",
-                mode,
-                "--config",
-                str(eff_cfg_path),
-                "--model",
-                str(model_path),
-                "--output",
-                str(out_path),
-            ],
-            check=True,
-        )
+        cached_path = (resume_dir / f"e1_worker_{mode}.json") if resume_dir else None
+        if cached_path is not None and cached_path.is_file():
+            print(f"[phase1-e1] Reusing completed worker {idx}/{len(modes)} from {cached_path}", flush=True)
+            out_path.write_text(cached_path.read_text())
+        else:
+            print(f"[phase1-e1] Launching clean worker {idx}/{len(modes)}: mode={mode}", flush=True)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "loop_spec.phase1.inkling_e1",
+                    "--worker",
+                    "wallclock",
+                    "--mode",
+                    mode,
+                    "--config",
+                    str(eff_cfg_path),
+                    "--model",
+                    str(model_path),
+                    "--output",
+                    str(out_path),
+                ],
+                check=True,
+            )
         data = json.loads(out_path.read_text())
         worker_outputs[mode] = data
         b1_med = float(np.median([r["decode_ms_per_tok"] for r in data["b1_rows"]])) if data["b1_rows"] else 0.0

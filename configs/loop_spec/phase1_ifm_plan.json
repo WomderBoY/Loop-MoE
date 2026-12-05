@@ -2,7 +2,7 @@
   "plan": [
     {"phase": "setup", "of": 1, "unit": "env"},
     {"phase": "load_model", "of": 1, "unit": "model"},
-    {"phase": "collect_traces", "of": 96, "unit": "requests"},
+    {"phase": "collect_traces", "of": 72, "unit": "requests"},
     {"phase": "hw_microbench", "of": 1, "unit": "bench"},
     {"phase": "analyze", "of": 1, "unit": "analysis"}
   ]

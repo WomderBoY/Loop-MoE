@@ -196,10 +196,8 @@ def benchmark_inkling_hw_cost_model(
 ) -> dict[str, Any]:
     """Measure CUDA-Graph-timed SM120 MoE kernel latency and non-MoE layer latency."""
     import torch
-    from ..benchmark import capture, time_graphs
-    from ..core import balanced_routes
+    from ..benchmark import balanced_routes, capture, fit_union_cost, time_graphs
     from ..inkling_route import _build_masked_route
-    from ..metrics import fit_union_cost
     from vllm.models.inkling2.nvidia.ops.trtllm_bmm import ExpertPlan, expert_plan
     from loop_research.inkling2_vllm_hook import _bucket_eager_max_ctas
 
@@ -221,18 +219,19 @@ def benchmark_inkling_hw_cost_model(
             gate.bias,
             gate.counters,
             experts.counts,
-            gate.topk,
-            gate.route_scale,
+            k_topk,
+            k_topk,
+            float(gate.route_scale),
+            1.0,
+            True,
             experts.expert_bounds,
             plan,
             *experts.scales("w13"),
-            None,
             allowed=None,
             forced=forced_ids,
             renorm=False,
-            gamma=1.0,
         )
-        return experts(x.contiguous(), routing, quantized, plan, True, None)
+        return experts(x.contiguous(), routing, quantized, plan, reduce=True, push=None)
 
     moe_points: list[dict[str, Any]] = []
     fit_rows: list[dict[str, Any]] = []
@@ -270,7 +269,7 @@ def benchmark_inkling_hw_cost_model(
                     "union": u_int,
                     "median_us": float(m["median"]),
                     "iqr_us": float(m["iqr"]),
-                    "p95_us": float(m["p95"]),
+                    "p95_us": float(np.quantile(m["samples_us"], 0.95)),
                 }
                 moe_points.append(pt)
                 rows_this.append({"union": u_int, **m})
@@ -332,8 +331,8 @@ def benchmark_inkling_hw_cost_model(
     # Extract per-layer slopes at T=8 (most representative verify width)
     layer_slopes_t8: dict[int, float] = {}
     for fr in fit_rows:
-        if fr["tokens"] == 8 and fr["fit"].get("slope") is not None:
-            layer_slopes_t8[int(fr["layer"])] = float(fr["fit"]["slope"])
+        if fr["tokens"] == 8 and fr["fit"].get("beta_us") is not None:
+            layer_slopes_t8[int(fr["layer"])] = float(fr["fit"]["beta_us"])
 
     return {
         "model": "inkling",

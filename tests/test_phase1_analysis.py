@@ -241,6 +241,26 @@ class Phase1AnalysisTests(unittest.TestCase):
         self.assertAlmostEqual(core["top1_minus_cheapest_candidate"]["mean"], 2.0, places=5)
         self.assertGreater(core["variance_decomposition"]["within_share_of_total_var"], 0.99)
 
+    def test_benchmark_helpers_import_and_keys(self):
+        # Guard against missing exports or mismatched dict keys in hw_microbench
+        from loop_spec.metrics import summarize
+
+        s = summarize([10.0, 20.0, 30.0, 40.0])
+        self.assertIn("median", s)
+        self.assertIn("iqr", s)
+        # Inspect benchmark module AST/source to verify balanced_routes and fit_union_cost live in benchmark.py
+        import ast
+        from pathlib import Path
+
+        tree = ast.parse(Path("loop_spec/benchmark.py").read_text())
+        defs = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+        self.assertTrue({"balanced_routes", "capture", "time_graphs", "fit_union_cost"} <= defs)
+        # Verify no phase1 module imports balanced_routes from ..core or fit_union_cost from ..metrics
+        for py in Path("loop_spec/phase1").glob("*.py"):
+            src = py.read_text()
+            self.assertNotIn("from ..core import balanced_routes", src)
+            self.assertNotIn("from ..metrics import fit_union_cost", src)
+
     def test_preflight_sibling_wait_never_touches_other_users_gpu(self):
         other_user_busy = GPUStatus(0, "GPU-other", "RTX", 30000, 72000, 95, [12345])
         fake_lock = MagicMock()
