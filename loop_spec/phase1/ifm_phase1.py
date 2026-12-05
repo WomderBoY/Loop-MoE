@@ -712,11 +712,11 @@ def run_phase1_ifm(
                         k_cur = min(draft_k, max_new_tokens - gen_count)
                         if k_cur <= 0:
                             break
-                        base_len = engine.cache_len
+                        base_len = engine.snapshot_len()
                         torch.cuda.synchronize()
                         t_d0 = time.perf_counter()
-                        draft_ids, _dp, _t8i, _t8p = engine.propose_shallow_drafts(
-                            anchor, k=k_cur, draft_loops=draft_loops
+                        draft_ids, _dp, _t8i, _t8p = engine.draft_shallow_rollout(
+                            anchor, k_cur, draft_loops=draft_loops
                         )
                         torch.cuda.synchronize()
                         draft_times_us.append((time.perf_counter() - t_d0) * 1e6)
