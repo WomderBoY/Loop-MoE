@@ -1,0 +1,11 @@
+<signal name="e8_core_within_step_range" label="Core within-step delta-|S| range" unit="exp" digits="2" />
+<signal name="e8_core_within_step_std" label="Core within-step delta-|S| std" unit="exp" digits="2" />
+<signal name="e8_core_within_var_share" label="Core within-step variance share" scale="100" unit="%" digits="1" />
+<signal name="e8_core_top1_minus_cheapest" label="Core top1 - cheapest saving" unit="exp" digits="2" />
+<signal name="e8_coda_within_step_range" label="Coda within-step delta-|S| range" unit="exp" digits="2" />
+<signal name="e8_coda_within_var_share" label="Coda within-step variance share" scale="100" unit="%" digits="1" />
+<signal name="probed_steps" label="Probed decoding steps" digits="0" />
+<view headline="e8_core_within_step_range probed_steps">
+  <stats of="e8_core_within_step_range e8_core_within_step_std e8_core_within_var_share e8_core_top1_minus_cheapest e8_coda_within_step_range e8_coda_within_var_share" />
+  <chart phase="probe_candidates" title="Completed candidate variance probes" y="probed_steps" ghost="false" />
+</view>
