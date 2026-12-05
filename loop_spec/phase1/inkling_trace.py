@@ -623,6 +623,8 @@ def run_phase1_inkling_trace(cfg: dict[str, Any], model_path: Path, out_dir: Pat
                 )
             if si % 16 == 0 or si == len(e8_targets):
                 _report("e8_candidates", step=si, total=max(1, len(e8_targets)))
+        torch.save(e8_probes, out_dir / "e8_probes.pt")
+        (out_dir / "batch_sat_rows_raw.json").write_text(json.dumps(hook_state["batch_sat_rows"], indent=2) + "\n")
 
         # ------------------------------------------------------------------
         # Stage 4: Compact Inkling SM120 Hardware Cost Model (for E6)
