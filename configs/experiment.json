@@ -1,58 +1,28 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "routes",
-  "model": "inkling",
-  "local_dir": "thinkingmachines__Inkling-2-Mini",
+  "stage": "phase1_ifm",
+  "model": "ifm_ouro",
+  "local_dir": "IFM__LoopedLM-P1-moe-ouro-500b",
   "assets": [
-    "inkling2_mini"
+    "ifm_ouro"
   ],
-  "need_xllm": false,
-  "seed": 20261202,
-  "min_vram_mib": 32000,
+  "need_xllm": true,
+  "seed": 20261205,
+  "min_vram_mib": 20000,
+  "gpu_wait_for_sibling_sec": 3600,
   "max_model_len": 2048,
   "gpu_memory_utilization": 0.72,
   "verification_early_exit": false,
-  "node_buckets": [
-    1,
-    2,
-    4,
-    8,
-    12,
-    16
-  ],
-  "prompts": "configs/loop_spec/smoke_prompts.jsonl",
+  "node_buckets": [1, 2, 4, 8, 12, 16],
+  "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
   "h1": {
-    "layers": [
-      6,
-      17
-    ],
-    "tokens": [
-      8,
-      16
-    ],
-    "union_grid": [
-      2,
-      4,
-      8,
-      16,
-      24,
-      32,
-      48,
-      64,
-      96
-    ],
-    "warmup": 10,
-    "repeats": 30,
+    "layers": [0, 7, 14, 21, 27],
+    "tokens": [1, 2, 4, 8, 16],
+    "union_grid": [2, 4, 6, 8, 12, 16, 20, 25],
+    "warmup": 8,
+    "repeats": 25,
     "flush_mib": 256
-  },
-  "collect": {
-    "max_new_tokens": 32
-  },
-  "h4": {
-    "positions_per_request": 32
-  },
-  "h6": {
-    "prefix_len": 512
   },
   "head": {
     "width": 512,
@@ -68,15 +38,6 @@
     "gate_epochs": 3,
     "gate_learning_rate": 0.001
   },
-  "screen": {
-    "quotas": [
-      0,
-      2,
-      4
-    ],
-    "default_quota": 0,
-    "noise": 0.0
-  },
   "replay": {
     "cap": 12,
     "positions_per_request": 8,
@@ -85,53 +46,19 @@
     "probability_threshold": 0.5,
     "generation_threshold": 0.1
   },
-  "correctness": {
-    "requests": 64,
-    "temperatures": [
-      0.0,
-      0.7
-    ],
-    "max_new_tokens": 32
-  },
-  "baseline": {
-    "blocks": 2,
-    "batches": [
-      1,
-      2,
-      4,
-      8,
-      16
-    ],
-    "contexts": [
-      512,
-      2048,
-      8192
-    ],
-    "capture_sizes": [
-      1,
-      2,
-      4,
-      8,
-      12,
-      16,
-      24,
-      32,
-      64,
-      128,
-      256
-    ],
-    "new_tokens": 128,
-    "dspark_tokens": 8,
-    "warmup": 3,
-    "repeats": 10
-  },
-  "gpu_index": 4,
-  "data": {
-    "prepare_eval": true,
-    "domains": [
-      "math",
-      "code"
-    ],
-    "eval_per_domain": 32
+  "phase1_ifm": {
+    "per_domain": 32,
+    "max_new_tokens": 128,
+    "draft_k": 7,
+    "draft_loops": 2,
+    "cut_loops": [0, 1],
+    "e8_steps_per_req": 4,
+    "e8_max_steps": 192,
+    "e6_draft_budgets": [1, 2, 4, 7, 8, 16],
+    "hw_layers": [0, 7, 14, 21, 27],
+    "hw_token_buckets": [1, 2, 3, 5, 8, 12, 16, 24, 32],
+    "hw_union_grid": [2, 4, 6, 8, 12, 16, 20, 25],
+    "hw_warmup": 8,
+    "hw_repeats": 25
   }
 }
