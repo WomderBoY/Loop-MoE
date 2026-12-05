@@ -13,13 +13,40 @@
   "max_model_len": 2048,
   "gpu_memory_utilization": 0.78,
   "verification_early_exit": false,
-  "node_buckets": [1, 2, 4, 8, 12, 16],
+  "node_buckets": [
+    1,
+    2,
+    4,
+    8,
+    12,
+    16
+  ],
   "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
   "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
   "h1": {
-    "layers": [0, 6, 11, 17, 23],
-    "tokens": [1, 2, 4, 8, 16],
-    "union_grid": [8, 16, 24, 32, 48, 64, 96],
+    "layers": [
+      0,
+      6,
+      11,
+      17,
+      23
+    ],
+    "tokens": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "union_grid": [
+      8,
+      16,
+      24,
+      32,
+      48,
+      64,
+      96
+    ],
     "warmup": 8,
     "repeats": 25,
     "flush_mib": 256
@@ -60,15 +87,52 @@
     "per_domain_prob": 16,
     "max_new_tokens": 128,
     "sample_temperature": 0.6,
-    "batches": [1, 2, 4, 8, 16],
-    "batches_prob": [1],
+    "batches": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "batches_prob": [
+      1
+    ],
     "short_k_max_batch": 8,
     "batch_repeats": 3,
     "step_telemetry_requests": 48,
-    "hw_layers": [0, 6, 11, 17, 23],
-    "hw_token_buckets": [1, 2, 3, 5, 8, 12, 16, 32, 64, 128],
-    "hw_union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96, 120],
+    "hw_layers": [
+      0,
+      6,
+      11,
+      17,
+      23
+    ],
+    "hw_token_buckets": [
+      1,
+      2,
+      3,
+      5,
+      8,
+      12,
+      16,
+      32,
+      64,
+      128
+    ],
+    "hw_union_grid": [
+      8,
+      12,
+      16,
+      20,
+      24,
+      32,
+      48,
+      64,
+      96,
+      120
+    ],
     "hw_warmup": 8,
-    "hw_repeats": 25
+    "hw_repeats": 25,
+    "resume_workers_from_dir": "/data1/shared/wangbangyuan/runs/d7d2086e-30a0-4a38-bbb0-be60d933ef2d"
   }
 }
