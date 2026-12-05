@@ -47,11 +47,11 @@
     "generation_threshold": 0.1
   },
   "phase1_ifm": {
-    "per_domain": 32,
+    "per_domain": 24,
     "max_new_tokens": 128,
     "draft_k": 7,
-    "draft_loops": 2,
-    "cut_loops": [0, 1],
+    "draft_loops": 3,
+    "cut_loops": [0, 1, 2],
     "e8_steps_per_req": 4,
     "e8_max_steps": 192,
     "e6_draft_budgets": [1, 2, 4, 7, 8, 16],
