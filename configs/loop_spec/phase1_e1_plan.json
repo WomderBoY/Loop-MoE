@@ -1,0 +1,7 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "e1_workers", "of": 8, "unit": "workers"},
+    {"phase": "e1_analyze", "of": 1, "unit": "summary"}
+  ]
+}

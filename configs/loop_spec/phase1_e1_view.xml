@@ -1,0 +1,12 @@
+<signal name="dspark_k7_speedup" label="DSpark k=7 speedup vs AR" unit="x" digits="3" better="higher" />
+<signal name="ar_decode_ms_per_tok" label="AR decode ms/tok" unit="ms" digits="2" better="lower" />
+<signal name="dspark_k7_decode_ms_per_tok" label="DSpark k=7 decode ms/tok" unit="ms" digits="2" better="lower" />
+<signal name="dspark_k7_mean_accepted_len" label="DSpark k=7 mean accepted len" unit="tok" digits="2" better="higher" />
+<signal name="dspark_k7_neg_step_frac" label="Negative speedup step share" scale="100" unit="%" digits="1" better="lower" />
+<signal name="worker_decode_ms_per_tok" label="Worker B=1 decode ms/tok" unit="ms" digits="2" better="lower" />
+<signal name="worker_mean_accepted_len" label="Worker mean accepted len" unit="tok" digits="2" better="higher" />
+<view headline="dspark_k7_speedup worker_decode_ms_per_tok">
+  <stats of="dspark_k7_speedup ar_decode_ms_per_tok dspark_k7_decode_ms_per_tok dspark_k7_mean_accepted_len dspark_k7_neg_step_frac" />
+  <chart phase="e1_workers" title="Worker B=1 decode ms/tok across modes" y="worker_decode_ms_per_tok" ghost="false" />
+  <chart phase="e1_workers" title="Worker mean accepted length" y="worker_mean_accepted_len" ghost="false" />
+</view>

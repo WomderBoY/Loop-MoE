@@ -1,0 +1,11 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "load_model", "of": 1, "unit": "model"},
+    {"phase": "collect_traces", "of": 96, "unit": "requests"},
+    {"phase": "batch_saturation", "of": 5, "unit": "batches"},
+    {"phase": "e8_candidates", "of": 192, "unit": "steps"},
+    {"phase": "hw_microbench", "of": 1, "unit": "bench"},
+    {"phase": "analyze", "of": 1, "unit": "analysis"}
+  ]
+}

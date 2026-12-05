@@ -1,0 +1,74 @@
+{
+  "idea": "loop_moe_spec",
+  "stage": "phase1_e1",
+  "model": "inkling",
+  "local_dir": "thinkingmachines__Inkling-2-Mini",
+  "assets": [
+    "inkling2_mini"
+  ],
+  "need_xllm": false,
+  "seed": 20261205,
+  "min_vram_mib": 32000,
+  "gpu_wait_for_sibling_sec": 3600,
+  "max_model_len": 2048,
+  "gpu_memory_utilization": 0.78,
+  "verification_early_exit": false,
+  "node_buckets": [1, 2, 4, 8, 12, 16],
+  "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "h1": {
+    "layers": [0, 6, 11, 17, 23],
+    "tokens": [1, 2, 4, 8, 16],
+    "union_grid": [8, 16, 24, 32, 48, 64, 96],
+    "warmup": 8,
+    "repeats": 25,
+    "flush_mib": 256
+  },
+  "head": {
+    "width": 512,
+    "heads": 8,
+    "depth": 2,
+    "horizon": 4,
+    "gate_width": 256,
+    "shallow_depth": 0,
+    "context_window": 32,
+    "train_window": 16,
+    "epochs": 3,
+    "learning_rate": 0.0001,
+    "gate_epochs": 3,
+    "gate_learning_rate": 0.001
+  },
+  "replay": {
+    "cap": 12,
+    "positions_per_request": 8,
+    "stride": 4,
+    "root_width": 2,
+    "probability_threshold": 0.5,
+    "generation_threshold": 0.1
+  },
+  "e1": {
+    "modes": [
+      "ar",
+      "dspark_k7",
+      "dspark_k4",
+      "dspark_k2",
+      "dspark_k1",
+      "ar_prob",
+      "dspark_k7_prob"
+    ],
+    "per_domain": 32,
+    "per_domain_prob": 16,
+    "max_new_tokens": 128,
+    "sample_temperature": 0.6,
+    "batches": [1, 2, 4, 8, 16],
+    "batches_prob": [1],
+    "short_k_max_batch": 8,
+    "batch_repeats": 3,
+    "step_telemetry_requests": 48,
+    "hw_layers": [0, 6, 11, 17, 23],
+    "hw_token_buckets": [1, 2, 3, 5, 8, 12, 16, 32, 64, 128],
+    "hw_union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96, 120],
+    "hw_warmup": 8,
+    "hw_repeats": 25
+  }
+}

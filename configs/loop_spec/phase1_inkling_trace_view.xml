@@ -1,0 +1,14 @@
+<signal name="e7_wasted_share_of_extra_experts" label="E7 Wasted share of extra experts" scale="100" unit="%" digits="1" />
+<signal name="e7_loop1_shedding_auroc" label="E7 Loop 1 shedding AUROC" digits="3" better="higher" />
+<signal name="e6_k7_wavefront_over_lockstep_loads" label="E6 WaveFront/Lockstep loads (k=7)" unit="x" digits="3" better="lower" />
+<signal name="e6_k7_wavefront_over_lockstep_ms" label="E6 WaveFront/Lockstep time (k=7)" unit="x" digits="3" better="lower" />
+<signal name="e2_mixed_minus_same_experts" label="E2 Mixed - Same union" unit="exp" digits="3" />
+<signal name="e2_layer17_extra_share" label="E2 Layer 17 extra share" scale="100" unit="%" digits="1" />
+<signal name="e8_core_within_step_range" label="E8 Core within-step delta-|S| range" unit="exp" digits="2" />
+<signal name="e8_core_within_var_share" label="E8 Within-step variance share" scale="100" unit="%" digits="1" />
+<signal name="e7_lossless_valid" label="E7 Lossless check" digits="0" labels='{"1":"exact","0":"mismatch"}' />
+<signal name="mean_accepted_len" label="Mean DSpark accepted len" unit="tok" digits="2" />
+<view headline="e7_wasted_share_of_extra_experts mean_accepted_len">
+  <stats of="e7_wasted_share_of_extra_experts e7_loop1_shedding_auroc e6_k7_wavefront_over_lockstep_loads e6_k7_wavefront_over_lockstep_ms e2_mixed_minus_same_experts e2_layer17_extra_share e8_core_within_step_range e8_core_within_var_share e7_lossless_valid" />
+  <chart phase="collect_traces" title="Running mean DSpark accepted length" y="mean_accepted_len" ghost="false" />
+</view>

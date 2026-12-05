@@ -13,6 +13,34 @@ UV_BIN="$(command -v uv || true)"
 if [[ -z "$UV_BIN" && -x "$HOME/inkling-vllm-env/bin/uv" ]]; then
   UV_BIN="$HOME/inkling-vllm-env/bin/uv"
 fi
+if [[ "$MODEL_KIND" != inkling && -x "$HOME/loop-moe-env/bin/python" ]]; then
+  if "$HOME/loop-moe-env/bin/python" -c 'import torch, triton, transformers, safetensors, einops, tiktoken, sentencepiece, blobfile, typeguard, numpy' >/dev/null 2>&1; then
+    printf '[spec-setup] Reusing verified pre-installed IFM environment: %s\n' "$HOME/loop-moe-env"
+    SPEC_PYTHON="$HOME/loop-moe-env/bin/python"
+    XLLM_LOOP_DIR="${XLLM_LOOP_DIR:-$ROOT_DIR/.deps/xllm-loop}"
+    XLLM_REV=755c7b3a91081fe0f83500eabd53bd2490b8b745
+    if [[ -d "$XLLM_LOOP_DIR/.git" && "$(git -C "$XLLM_LOOP_DIR" rev-parse HEAD 2>/dev/null || true)" == "$XLLM_REV" ]]; then
+      printf '[spec-setup] xllm-loop already pinned at %s (%s); skipping checkout (race-free)\n' "$XLLM_REV" "$XLLM_LOOP_DIR"
+    else
+      if [[ ! -d "$XLLM_LOOP_DIR/.git" ]]; then
+        mkdir -p "$(dirname "$XLLM_LOOP_DIR")"
+        git clone --no-checkout https://github.com/ifm-ai/xllm-loop.git "$XLLM_LOOP_DIR"
+      fi
+      if [[ -n "$(git -C "$XLLM_LOOP_DIR" status --porcelain)" ]]; then
+        echo 'Refusing to change a dirty xllm dependency checkout.' >&2; exit 2
+      fi
+      if ! git -C "$XLLM_LOOP_DIR" cat-file -e "$XLLM_REV^{commit}" 2>/dev/null; then
+        git -C "$XLLM_LOOP_DIR" fetch --depth=1 origin "$XLLM_REV"
+      fi
+      git -C "$XLLM_LOOP_DIR" checkout --detach "$XLLM_REV"
+    fi
+    mkdir -p "$SPEC_ENV_DIR"
+    printf '%s\n' "$SPEC_PYTHON" > "$SPEC_ENV_DIR/python_bin.txt"
+    "$SPEC_PYTHON" -m pip freeze > "$SPEC_ENV_DIR/resolved-requirements.txt" 2>/dev/null || true
+    printf 'Environment ready (reused): %s\n' "$HOME/loop-moe-env"
+    exit 0
+  fi
+fi
 if [[ ! -x "$SPEC_ENV_DIR/bin/python" ]]; then
   if [[ -n "$UV_BIN" ]]; then
     "$UV_BIN" venv --python "$BASE_PYTHON" "$SPEC_ENV_DIR"
@@ -56,21 +84,35 @@ if [[ "$MODEL_KIND" == inkling ]]; then
   source "$SPEC_ENV_DIR/toolchain.env"
   "$SPEC_PYTHON" -c 'from loop_spec.preflight import inkling_capabilities; print(inkling_capabilities())'
 else
-  "${INSTALL[@]}" -r requirements-loop-spec-ifm.txt --extra-index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}"
+  PACKAGE_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple
+  if [[ -n "$UV_BIN" ]]; then
+    "${INSTALL[@]}" --index "$PACKAGE_INDEX" --default-index https://pypi.org/simple \
+      --extra-index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}" \
+      --index-strategy unsafe-first-match -r requirements-loop-spec-ifm.txt
+  else
+    "${INSTALL[@]}" -i "$PACKAGE_INDEX" --extra-index-url https://pypi.org/simple \
+      --extra-index-url "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}" \
+      -r requirements-loop-spec-ifm.txt
+  fi
   XLLM_LOOP_DIR="${XLLM_LOOP_DIR:-$ROOT_DIR/.deps/xllm-loop}"
   XLLM_REV=755c7b3a91081fe0f83500eabd53bd2490b8b745
-  if [[ ! -d "$XLLM_LOOP_DIR/.git" ]]; then
-    mkdir -p "$(dirname "$XLLM_LOOP_DIR")"
-    git clone --no-checkout https://github.com/ifm-ai/xllm-loop.git "$XLLM_LOOP_DIR"
+  if [[ -d "$XLLM_LOOP_DIR/.git" && "$(git -C "$XLLM_LOOP_DIR" rev-parse HEAD 2>/dev/null || true)" == "$XLLM_REV" ]]; then
+    printf '[spec-setup] xllm-loop already pinned at %s (%s); skipping checkout (race-free)\n' "$XLLM_REV" "$XLLM_LOOP_DIR"
+  else
+    if [[ ! -d "$XLLM_LOOP_DIR/.git" ]]; then
+      mkdir -p "$(dirname "$XLLM_LOOP_DIR")"
+      git clone --no-checkout https://github.com/ifm-ai/xllm-loop.git "$XLLM_LOOP_DIR"
+    fi
+    if [[ -n "$(git -C "$XLLM_LOOP_DIR" status --porcelain)" ]]; then
+      echo 'Refusing to change a dirty xllm dependency checkout.' >&2; exit 2
+    fi
+    if ! git -C "$XLLM_LOOP_DIR" cat-file -e "$XLLM_REV^{commit}" 2>/dev/null; then
+      git -C "$XLLM_LOOP_DIR" fetch --depth=1 origin "$XLLM_REV"
+    fi
+    git -C "$XLLM_LOOP_DIR" checkout --detach "$XLLM_REV"
   fi
-  if [[ -n "$(git -C "$XLLM_LOOP_DIR" status --porcelain)" ]]; then
-    echo 'Refusing to change a dirty xllm dependency checkout.' >&2; exit 2
-  fi
-  if ! git -C "$XLLM_LOOP_DIR" cat-file -e "$XLLM_REV^{commit}" 2>/dev/null; then
-    git -C "$XLLM_LOOP_DIR" fetch --depth=1 origin "$XLLM_REV"
-  fi
-  git -C "$XLLM_LOOP_DIR" checkout --detach "$XLLM_REV"
 fi
+printf '%s\n' "$SPEC_PYTHON" > "$SPEC_ENV_DIR/python_bin.txt"
 if [[ -n "$UV_BIN" ]]; then
   "$UV_BIN" pip freeze --python "$SPEC_PYTHON" > "$SPEC_ENV_DIR/resolved-requirements.txt"
 else
