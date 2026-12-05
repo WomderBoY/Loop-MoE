@@ -428,9 +428,7 @@ def _benchmark_ifm_hw_cost_model(
 ) -> dict[str, Any]:
     """Measure CUDA-Graph-timed Triton MoE kernel latency and non-MoE layer latency on IFM."""
     import torch
-    from ..benchmark import capture, time_graphs
-    from ..core import balanced_routes
-    from ..metrics import fit_union_cost
+    from ..benchmark import balanced_routes, capture, fit_union_cost, time_graphs
 
     model = engine.model
     hidden = int(model.layers[0].moe.router.weight.shape[1])
@@ -493,7 +491,7 @@ def _benchmark_ifm_hw_cost_model(
                         "union": u_int,
                         "median_us": float(m["median"]),
                         "iqr_us": float(m["iqr"]),
-                        "p95_us": float(m["p95"]),
+                        "p95_us": float(np.quantile(m["samples_us"], 0.95)),
                     }
                 )
                 rows_this.append({"union": u_int, **m})
@@ -545,8 +543,8 @@ def _benchmark_ifm_hw_cost_model(
 
     layer_slopes_t8: dict[int, float] = {}
     for fr in fit_rows:
-        if fr["tokens"] == 8 and fr["fit"].get("slope") is not None:
-            layer_slopes_t8[int(fr["layer"])] = float(fr["fit"]["slope"])
+        if fr["tokens"] == 8 and fr["fit"].get("beta_us") is not None:
+            layer_slopes_t8[int(fr["layer"])] = float(fr["fit"]["beta_us"])
 
     return {
         "model": engine.model_kind,
@@ -831,6 +829,7 @@ def run_phase1_ifm(
                     mean_accepted_len=mean_acc,
                 )
 
+    torch.save(e8_probes, out_dir / "e8_probes.pt")
     # ------------------------------------------------------------------
     # Stage 2: CUDA-Graph Triton MoE + Non-MoE Hardware Cost Model (for E6)
     # ------------------------------------------------------------------
