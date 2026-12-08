@@ -1,0 +1,77 @@
+{
+  "idea": "loop_moe_spec",
+  "stage": "phase2_p0a_probe_brake",
+  "model": "inkling",
+  "local_dir": "thinkingmachines__Inkling-2-Mini",
+  "assets": [
+    "inkling2_mini"
+  ],
+  "need_xllm": false,
+  "seed": 20261205,
+  "min_vram_mib": 32000,
+  "gpu_wait_for_sibling_sec": 3600,
+  "max_model_len": 2048,
+  "gpu_memory_utilization": 0.72,
+  "verification_early_exit": false,
+  "node_buckets": [1, 2, 4, 8, 12, 16],
+  "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "h1": {
+    "layers": [0, 6, 11, 17, 20, 23],
+    "tokens": [1, 2, 4, 8, 16, 32],
+    "union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
+    "warmup": 6,
+    "repeats": 20,
+    "flush_mib": 256
+  },
+  "head": {
+    "width": 512,
+    "heads": 8,
+    "depth": 2,
+    "horizon": 4,
+    "gate_width": 256,
+    "shallow_depth": 0,
+    "context_window": 32,
+    "train_window": 16,
+    "epochs": 3,
+    "learning_rate": 0.0001,
+    "gate_epochs": 3,
+    "gate_learning_rate": 0.001
+  },
+  "replay": {
+    "cap": 12,
+    "positions_per_request": 8,
+    "stride": 4,
+    "root_width": 2,
+    "probability_threshold": 0.5,
+    "generation_threshold": 0.1
+  },
+  "phase2_p0a": {
+    "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
+    "per_domain": 32,
+    "max_new_tokens": 128,
+    "cv_folds": 5,
+    "epochs": 24,
+    "batch_size": 256,
+    "rank": 128,
+    "mlp_hidden": 128,
+    "dropout": 0.25,
+    "probe_modes": [
+      "draft_prob_only",
+      "scalar_no_readout",
+      "scalar_with_readout",
+      "linear_pair",
+      "bottleneck_parent_only",
+      "bottleneck_child_only",
+      "bilinear_residual",
+      "bottleneck_pair_mlp",
+      "bottleneck_pair_plus_readout"
+    ],
+    "cold_layers": [0, 6, 11, 17, 20, 23],
+    "cold_tokens": [1, 2, 4, 8, 16, 32],
+    "cold_union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
+    "cold_warmup": 6,
+    "cold_repeats": 20,
+    "flush_mib": 256
+  }
+}

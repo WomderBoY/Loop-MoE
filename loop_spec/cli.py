@@ -43,6 +43,7 @@ def parser():
             "phase1_inkling_trace",
             "phase1_inkling_e8",
             "phase1_ifm",
+            "phase2_p0a_probe_brake",
         ],
     )
     p.add_argument("--model-dir", default="models")
@@ -199,6 +200,11 @@ def main(argv=None):
                 Path(args.xllm_loop_dir),
                 out,
             )
+            return
+        if stage == "phase2_p0a_probe_brake":
+            from .phase2.inkling_probe_brake import run_phase2_p0a_probe_brake
+
+            run_phase2_p0a_probe_brake(cfg, Path(args.model_dir) / cfg["local_dir"], out)
             return
         from .runtime import create_adapter
 

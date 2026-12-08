@@ -1,0 +1,15 @@
+<signal name="best_coda_bypass_causal_auroc" label="Best Coda-Bypass causal AUROC" digits="3" better="higher" />
+<signal name="best_coda_bypass_clean_auroc" label="Best Coda-Bypass clean cond AUROC" digits="3" better="higher" />
+<signal name="draft_only_causal_auroc" label="Draft-only causal AUROC" digits="3" better="higher" />
+<signal name="waste_saving_2pct_fc" label="Deep waste saved (<=2.5% false-cut)" scale="100" unit="%" digits="1" better="higher" />
+<signal name="bayes_tpot_gain_pct" label="Shedding modeled TPOT gain" unit="%" digits="2" better="higher" />
+<signal name="joint_two_stage_gain_pct" label="Two-stage modeled TPOT gain" unit="%" digits="2" better="higher" />
+<signal name="best_probe_b1_us" label="Probe GPU latency (B=1, bf16)" unit="us" digits="1" better="lower" />
+<signal name="brake_acc0_auroc" label="Pre-Entry Brake acc=0 AUROC" digits="3" better="higher" />
+<signal name="brake_tpot_gain_pct" label="Pre-Entry Brake TPOT gain" unit="%" digits="2" better="higher" />
+<signal name="cold_l2_slope_l23_us" label="Cold-L2 Coda L23 slope (T=8)" unit="us/exp" digits="2" />
+<signal name="eval_causal_auroc" label="Probe eval causal AUROC" digits="3" better="higher" />
+<view headline="best_coda_bypass_causal_auroc eval_causal_auroc">
+  <stats of="best_coda_bypass_causal_auroc best_coda_bypass_clean_auroc draft_only_causal_auroc waste_saving_2pct_fc bayes_tpot_gain_pct joint_two_stage_gain_pct best_probe_b1_us brake_acc0_auroc brake_tpot_gain_pct cold_l2_slope_l23_us" />
+  <chart phase="train_probes" title="Held-out causal AUROC across probe ablations" y="eval_causal_auroc" ghost="false" />
+</view>

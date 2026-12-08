@@ -1,6 +1,6 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "phase1_inkling_trace",
+  "stage": "phase2_p0a_probe_brake",
   "model": "inkling",
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "assets": [
@@ -17,9 +17,9 @@
   "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
   "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
   "h1": {
-    "layers": [0, 6, 11, 17, 23],
-    "tokens": [1, 2, 4, 8, 16],
-    "union_grid": [8, 16, 24, 32, 48, 64, 96],
+    "layers": [0, 6, 11, 17, 20, 23],
+    "tokens": [1, 2, 4, 8, 16, 32],
+    "union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
     "warmup": 6,
     "repeats": 20,
     "flush_mib": 256
@@ -46,17 +46,32 @@
     "probability_threshold": 0.5,
     "generation_threshold": 0.1
   },
-  "phase1_trace": {
+  "phase2_p0a": {
+    "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
     "per_domain": 32,
     "max_new_tokens": 128,
-    "saturation_batches": [1, 2, 4, 8, 16],
-    "e8_steps_per_req": 4,
-    "e8_max_steps": 192,
-    "e6_draft_budgets": [1, 2, 4, 7, 8, 16],
-    "hw_layers": [0, 6, 11, 17, 23],
-    "hw_token_buckets": [1, 2, 3, 5, 8, 12, 16],
-    "hw_union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
-    "hw_warmup": 6,
-    "hw_repeats": 20
+    "cv_folds": 5,
+    "epochs": 24,
+    "batch_size": 256,
+    "rank": 128,
+    "mlp_hidden": 128,
+    "dropout": 0.25,
+    "probe_modes": [
+      "draft_prob_only",
+      "scalar_no_readout",
+      "scalar_with_readout",
+      "linear_pair",
+      "bottleneck_parent_only",
+      "bottleneck_child_only",
+      "bilinear_residual",
+      "bottleneck_pair_mlp",
+      "bottleneck_pair_plus_readout"
+    ],
+    "cold_layers": [0, 6, 11, 17, 20, 23],
+    "cold_tokens": [1, 2, 4, 8, 16, 32],
+    "cold_union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
+    "cold_warmup": 6,
+    "cold_repeats": 20,
+    "flush_mib": 256
   }
 }

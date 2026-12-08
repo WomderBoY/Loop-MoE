@@ -1,0 +1,13 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "featurize", "of": 1, "unit": "dataset"},
+    {"phase": "load_model", "of": 1, "unit": "model"},
+    {"phase": "collect_brake", "of": 96, "unit": "requests"},
+    {"phase": "cold_l2_bench", "of": 2, "unit": "benches"},
+    {"phase": "train_probes", "of": 9, "unit": "probes"},
+    {"phase": "probe_latency", "of": 1, "unit": "bench"},
+    {"phase": "calibrate_brake", "of": 1, "unit": "policy"},
+    {"phase": "summary", "of": 1, "unit": "summary"}
+  ]
+}
