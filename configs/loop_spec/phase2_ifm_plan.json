@@ -1,0 +1,12 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "load_model", "of": 1, "unit": "model"},
+    {"phase": "collect_traces", "of": 72, "unit": "requests"},
+    {"phase": "train_probes", "of": 1, "unit": "probes"},
+    {"phase": "hw_microbench", "of": 1, "unit": "bench"},
+    {"phase": "live_bench", "of": 18, "unit": "requests"},
+    {"phase": "e8_parasitic", "of": 24, "unit": "requests"},
+    {"phase": "summarize", "of": 1, "unit": "summary"}
+  ]
+}

@@ -59,7 +59,6 @@
     "hw_token_buckets": [1, 2, 3, 5, 8, 12, 16, 24, 32],
     "hw_union_grid": [2, 4, 6, 8, 12, 16, 20, 25],
     "hw_warmup": 8,
-    "hw_repeats": 25,
-    "resume_traces_from_dir": "/data1/shared/wangbangyuan/runs/8189b201-a126-4615-8f89-f3e10774aca4"
+    "hw_repeats": 25
   }
 }

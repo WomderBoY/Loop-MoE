@@ -41,7 +41,9 @@ def parser():
             "native_baseline",
             "phase1_e1",
             "phase1_inkling_trace",
+            "phase1_inkling_e8",
             "phase1_ifm",
+            "phase2_ifm",
         ],
     )
     p.add_argument("--model-dir", default="models")
@@ -182,12 +184,29 @@ def main(argv=None):
 
             run_phase1_inkling_trace(cfg, Path(args.model_dir) / cfg["local_dir"], out)
             return
+        if stage == "phase1_inkling_e8":
+            from .phase1.inkling_e8 import run_phase1_inkling_e8
+
+            run_phase1_inkling_e8(cfg, Path(args.model_dir) / cfg["local_dir"], out)
+            return
         if stage == "phase1_ifm":
             from .phase1.ifm_phase1 import run_phase1_ifm
 
             if not args.xllm_loop_dir:
                 raise ValueError("phase1_ifm requires --xllm-loop-dir")
             run_phase1_ifm(
+                cfg,
+                Path(args.model_dir) / cfg["local_dir"],
+                Path(args.xllm_loop_dir),
+                out,
+            )
+            return
+        if stage == "phase2_ifm":
+            from .phase2.ifm_phase2 import run_phase2_ifm
+
+            if not args.xllm_loop_dir:
+                raise ValueError("phase2_ifm requires --xllm-loop-dir")
+            run_phase2_ifm(
                 cfg,
                 Path(args.model_dir) / cfg["local_dir"],
                 Path(args.xllm_loop_dir),

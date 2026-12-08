@@ -1,0 +1,24 @@
+<signal name="loop1_probe_auroc" label="Loop-1 Coda-Bypass AUROC" digits="3" better="higher" />
+<signal name="loop1_scalar_auroc" label="Loop-1 Clean Scalar AUROC" digits="3" better="higher" />
+<signal name="loop1_draft_auroc" label="Draft-Prob-Only AUROC" digits="3" better="higher" />
+<signal name="loop2_probe_auroc" label="Loop-2 Coda-Bypass AUROC" digits="3" better="higher" />
+<signal name="loop1_probe_latency_us" label="Loop-1 Probe Latency" unit="us" digits="1" better="lower" />
+<signal name="joint_wf_shed_loads_ratio" label="Joint WF+Shed / Lockstep Loads" unit="x" digits="3" better="lower" />
+<signal name="joint_wf_shed_verify_ms_ratio" label="Joint WF+Shed / Lockstep Verify Time (Cold-L2)" unit="x" digits="3" better="lower" />
+<signal name="live_ar_ms_per_tok" label="Live AR Decode" unit="ms/tok" digits="2" better="lower" />
+<signal name="live_lockstep_verify_ms_per_tok" label="Live Lockstep Verify" unit="ms/tok" digits="2" better="lower" />
+<signal name="live_lockstep_shed_verify_ms_per_tok" label="Live Lockstep+Shed Verify" unit="ms/tok" digits="2" better="lower" />
+<signal name="live_wf_verify_ms_per_tok" label="Live WaveFront Verify" unit="ms/tok" digits="2" better="lower" />
+<signal name="live_wf_shed_verify_ms_per_tok" label="Live WaveFront+Shed Verify" unit="ms/tok" digits="2" better="lower" />
+<signal name="live_wf_shed_speedup_vs_lockstep" label="Live WF+Shed Speedup vs Lockstep" unit="x" digits="3" better="higher" />
+<signal name="live_wf_shed_speedup_vs_ar" label="Live WF+Shed Speedup vs AR" unit="x" digits="3" better="higher" />
+<signal name="lossless_exact_valid" label="Losslessness (T=0 &amp; Gumbel T=0.7)" digits="0" labels='{"1":"100% exact","0":"mismatch"}' />
+<signal name="e8_noren_b0_retention" label="E8 Parasitic NoRen b=0 Retention" scale="100" unit="%" digits="1" better="higher" />
+<signal name="e8_renorm_b0_retention" label="E8 Parasitic Renorm b=0 Retention" scale="100" unit="%" digits="1" better="higher" />
+<signal name="e8_noren_b2_retention" label="E8 Parasitic NoRen b=2 Retention" scale="100" unit="%" digits="1" better="higher" />
+<signal name="e8_shuffled_b0_retention" label="E8 Shuffled Control b=0 Retention" scale="100" unit="%" digits="1" />
+<signal name="mean_accepted_len" label="Running Mean Accepted Len" unit="tok" digits="2" />
+<view headline="live_wf_shed_speedup_vs_lockstep loop1_probe_auroc lossless_exact_valid">
+  <stats of="loop1_probe_auroc loop1_scalar_auroc loop1_draft_auroc loop2_probe_auroc loop1_probe_latency_us joint_wf_shed_loads_ratio joint_wf_shed_verify_ms_ratio live_ar_ms_per_tok live_lockstep_verify_ms_per_tok live_lockstep_shed_verify_ms_per_tok live_wf_verify_ms_per_tok live_wf_shed_verify_ms_per_tok live_wf_shed_speedup_vs_lockstep live_wf_shed_speedup_vs_ar lossless_exact_valid e8_noren_b0_retention e8_renorm_b0_retention e8_noren_b2_retention e8_shuffled_b0_retention" />
+  <chart phase="collect_traces" title="Running Mean Shallow-Loop Accepted Length" y="mean_accepted_len" ghost="false" />
+</view>
