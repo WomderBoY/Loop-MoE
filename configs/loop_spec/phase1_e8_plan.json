@@ -1,0 +1,9 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "load_model", "of": 1, "unit": "model"},
+    {"phase": "collect_snapshots", "of": 48, "unit": "requests"},
+    {"phase": "probe_candidates", "of": 144, "unit": "steps"},
+    {"phase": "analyze", "of": 1, "unit": "analysis"}
+  ]
+}
