@@ -1,0 +1,8 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "train_zero_probe", "of": 1, "unit": "probe"},
+    {"phase": "run_modes", "of": 7, "unit": "modes"},
+    {"phase": "analyze", "of": 1, "unit": "summary"}
+  ]
+}
