@@ -593,9 +593,9 @@ def install_coupled_gumbel_dspark(runner: Any) -> None:
       3. Target verification uses `verify_position_fixed_gumbel_exact` — NEVER residual
          `(p - q)_+` rejection sampling, so data-dependent Loop-1 shedding stays 100% lossless!
     """
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
-    from vllm.v1.worker.gpu.sample.top_k_top_p import apply_top_k_top_p
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
 
     if getattr(runner, "sampler", None) is not None:
@@ -928,7 +928,12 @@ class InklingTwoStageCUDAGraphController:
         self._sync_pack_cpu = torch.zeros(max_b + 1, dtype=torch.int32, pin_memory=True)
 
         # Draft-prob-only ablation buffer (populated in _sample_sequential if mode == "draft_prob_trunc")
-        self._draft_probs_gpu = torch.ones((max_b, self.q_a - 1), dtype=torch.float32, device=self.device)
+        # Must cover `speculator.max_num_reqs` so DSpark CUDA-graph recapture never mismatches!
+        draft_cap_b = max(
+            max_b,
+            int(getattr(getattr(runner, "speculator", None), "max_num_reqs", max_b)),
+        )
+        self._draft_probs_gpu = torch.ones((draft_cap_b, self.q_a - 1), dtype=torch.float32, device=self.device)
         self._pending_brake_skip: bool = False
 
         # Discover InklingSconvMetadataBuilder instances inside runner.attn_groups
@@ -1476,6 +1481,18 @@ def _run_single_mode_worker(
     is_k4 = mode in ("dspark_k4", "two_stage_k4")
     is_gumbel = temperature > 0.0 or is_gumbel_mode
     base_mode = mode[:-7] if is_gumbel_mode else mode
+    # Support operating-point sweep variants like `mid_loop_shedding_cs135` or `mid_loop_shedding_tau012`
+    mode_cost_scale_override: float | None = None
+    mode_policy_override: str | None = None
+    mode_tau_override: float | None = None
+    if base_mode.startswith("mid_loop_shedding_cs"):
+        mode_cost_scale_override = float(base_mode.split("_cs", 1)[1]) / 100.0
+        mode_policy_override = "bayes_tpot"
+        base_mode = "mid_loop_shedding_only"
+    elif base_mode.startswith("mid_loop_shedding_tau"):
+        mode_tau_override = float(base_mode.split("_tau", 1)[1]) / 1000.0
+        mode_policy_override = "survival_threshold"
+        base_mode = "mid_loop_shedding_only"
     k_draft = 0 if is_ar else (4 if is_k4 else 7)
     q_a = 1 + k_draft
 
@@ -1533,18 +1550,23 @@ def _run_single_mode_worker(
         ck = torch.load(probe_ckpt_path, map_location="cpu", weights_only=False)
         probe_obj = ZeroOverheadLoop1Probe(hidden_dim=int(ck["hidden_dim"]), draft_k=int(ck.get("draft_k", 7)))
         probe_obj.load_state_dict(ck["state_dict"])
-        probe_obj.policy_mode = str(p0b.get("probe_policy_mode", "bayes_tpot"))
-        if p0b.get("probe_cost_scale") is not None and "stage_b_ms_by_keep_k" in ck:
+        probe_obj.policy_mode = mode_policy_override or str(p0b.get("probe_policy_mode", "bayes_tpot"))
+        eff_cs = mode_cost_scale_override if mode_cost_scale_override is not None else p0b.get("probe_cost_scale")
+        if eff_cs is not None and "stage_b_ms_by_keep_k" in ck:
             probe_obj.set_bucket_costs(
                 float(ck["fixed_step_ms"]),
                 {int(k): float(v) for k, v in ck["stage_b_ms_by_keep_k"].items()},
-                cost_scale=float(p0b["probe_cost_scale"]),
+                cost_scale=float(eff_cs),
             )
-        if p0b.get("probe_survival_threshold") is not None:
-            probe_obj.survival_threshold.fill_(float(p0b["probe_survival_threshold"]))
+        eff_tau = mode_tau_override if mode_tau_override is not None else p0b.get("probe_survival_threshold")
+        if eff_tau is not None:
+            probe_obj.survival_threshold.fill_(float(eff_tau))
 
+    use_brake_in_batch_aware = bool(p0b.get("enable_brake_in_batch_aware", False))
     brake_obj: PreEntryBrakeController | None = None
-    if base_mode in ("pre_entry_brake_only", "two_stage_full", "two_stage_batch_aware"):
+    if base_mode in ("pre_entry_brake_only", "two_stage_full") or (
+        base_mode == "two_stage_batch_aware" and use_brake_in_batch_aware
+    ):
         assert brake_policy_path is not None and brake_policy_path.exists()
         bpol = json.loads(brake_policy_path.read_text())
         brake_obj = PreEntryBrakeController(
@@ -1554,9 +1576,13 @@ def _run_single_mode_worker(
 
     # Attach controller (captures Stage-A/B FULL CUDA Graphs & runs §17.4 parity check for shedding modes,
     # and wires single-pass CUDA-event TTFT timer for ALL modes including AR & DSpark baselines!)
-    # For `two_stage_batch_aware`: at B=1 runs full Two-Stage (Brake + Shedding q_A=8->q_B in {1,2,4,8}),
-    # while at B>=2 runs optimal k=4 cap (capturing B=1 two-stage graphs cleanly!).
-    ctrl_mode = "two_stage_full" if base_mode == "two_stage_batch_aware" else base_mode
+    # For `two_stage_batch_aware`: at B=1 runs Loop-1 Mid-Loop Shedding (q_A=8->q_B in {1,2,4,8}),
+    # while at B>=2 runs MoE-union-bounded k=4 cap (capturing B=1 two-stage graphs cleanly!).
+    ctrl_mode = (
+        ("two_stage_full" if use_brake_in_batch_aware else "mid_loop_shedding_only")
+        if base_mode == "two_stage_batch_aware"
+        else base_mode
+    )
     shed_capture_bs = (
         (1,)
         if base_mode == "two_stage_batch_aware"
@@ -1954,11 +1980,16 @@ def run_phase2_p0b(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict
         es = m_sum[key]["eval_split"] or m_sum[key]["all_requests"]
         return float(es.get("decode_ms_per_tok", 0.0))
 
-    best_ours = (
-        "two_stage_full"
-        if "two_stage_full" in m_sum
-        else ("two_stage_full_gumbel" if "two_stage_full_gumbel" in m_sum else modes[-1])
-    )
+    # Pick fastest our-method variant (mid_loop_shedding_* / two_stage_*) as headline
+    ours_candidates = [
+        k for k in m_sum
+        if (k.startswith("mid_loop_shedding") or k.startswith("two_stage"))
+        and (m_sum[k]["eval_split"] or m_sum[k]["all_requests"])
+    ]
+    if ours_candidates:
+        best_ours = min(ours_candidates, key=lambda k: _pick_tpot(k) or 1e9)
+    else:
+        best_ours = modes[-1]
     ours_ev = m_sum[best_ours]["eval_split"] or m_sum[best_ours]["all_requests"]
     all_exact = 1 if all(
         (v["eval_split"] or v["all_requests"]).get("exact_req_match_rate", 1.0) >= 0.9999

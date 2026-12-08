@@ -63,10 +63,10 @@
     "brake_threshold_override": 0.45,
     "draft_prob_threshold": 0.25,
     "modes": [
+      "draft_prob_trunc",
       "mid_loop_shedding_only",
       "two_stage_full",
       "pre_entry_brake_only",
-      "draft_prob_trunc",
       "dspark_k7",
       "dspark_k4",
       "ar_greedy"
