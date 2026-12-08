@@ -1,7 +1,7 @@
 <signal name="best_coda_bypass_causal_auroc" label="Best Coda-Bypass causal AUROC" digits="3" better="higher" />
 <signal name="best_coda_bypass_clean_auroc" label="Best Coda-Bypass clean cond AUROC" digits="3" better="higher" />
 <signal name="draft_only_causal_auroc" label="Draft-only causal AUROC" digits="3" better="higher" />
-<signal name="waste_saving_2pct_fc" label="Deep waste saved (<=2.5% false-cut)" scale="100" unit="%" digits="1" better="higher" />
+<signal name="waste_saving_2pct_fc" label="Deep waste saved (&lt;=2.5% false-cut)" scale="100" unit="%" digits="1" better="higher" />
 <signal name="bayes_tpot_gain_pct" label="Shedding modeled TPOT gain" unit="%" digits="2" better="higher" />
 <signal name="joint_two_stage_gain_pct" label="Two-stage modeled TPOT gain" unit="%" digits="2" better="higher" />
 <signal name="best_probe_b1_us" label="Probe GPU latency (B=1, bf16)" unit="us" digits="1" better="lower" />
