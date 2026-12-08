@@ -433,6 +433,11 @@ class PreEntryBrakeController:
         self._state: dict[str, dict[str, Any]] = {}
         self.total_decisions: int = 0
         self.total_brakes: int = 0
+        self._feat3_cpu = torch.zeros(3, dtype=torch.float32, pin_memory=torch.cuda.is_available())
+
+    def reset_request(self) -> None:
+        """Clear per-request causal EMA state without wiping cumulative benchmark counters."""
+        self._state.clear()
 
     def reset(self) -> None:
         self._state.clear()
@@ -448,7 +453,7 @@ class PreEntryBrakeController:
         is_prefill: bool,
     ) -> bool:
         """Update per-request causal history from the committed anchor row and decide if NEXT
-        step should skip DSpark (`num_spec_tokens = 0` -> 8.87 ms AR).
+        step should skip DSpark (`num_spec_tokens = 0` -> FULL CUDA-Graph AR).
 
         Because this ONLY uses features of already-committed tokens BEFORE proposing any draft,
         skipping DSpark is 100% mathematically lossless under BOTH greedy and any T>0 sampler!
@@ -472,19 +477,32 @@ class PreEntryBrakeController:
 
         st["step_idx"] += 1
 
-        # Compute exact post-Coda entropy, top-1 prob & top1-top2 margin on 1 row (~5 us on GPU!)
+        # Compute exact post-Coda [entropy, top1_prob, top1-top2 margin] in ONE tiny 3-float sync
         with torch.no_grad():
             lg = anchor_logits_1d.float()
             top2 = torch.topk(lg, k=2).values
             max_lg = top2[0]
-            # Numerically stable softmax entropy in 1 pass
             shifted = lg - max_lg
             ex = torch.exp(shifted)
             z_sum = ex.sum().clamp_min(1e-12)
-            probs = ex / z_sum
-            ent = float(-(probs * (shifted - torch.log(z_sum))).sum().item())
-            top1_p = float((1.0 / z_sum).item())
-            margin = float((top2[0] - top2[1]).item())
+            log_z = torch.log(z_sum)
+            ent_t = -(ex * (shifted - log_z)).sum() / z_sum
+            top1_p_t = 1.0 / z_sum
+            margin_t = top2[0] - top2[1]
+            feat3_gpu = torch.stack((ent_t, top1_p_t, margin_t))
+            if feat3_gpu.is_cuda:
+                self._feat3_cpu.copy_(feat3_gpu, non_blocking=False)
+                ent, top1_p, margin = (
+                    float(self._feat3_cpu[0]),
+                    float(self._feat3_cpu[1]),
+                    float(self._feat3_cpu[2]),
+                )
+            else:
+                ent, top1_p, margin = (
+                    float(feat3_gpu[0]),
+                    float(feat3_gpu[1]),
+                    float(feat3_gpu[2]),
+                )
 
         x = np.array(
             [
@@ -553,6 +571,17 @@ def verify_position_fixed_gumbel_exact(
     return sampled, num_sampled, num_rejected
 
 
+def _recapture_speculator_graphs(speculator: Any) -> None:
+    """Re-capture DSpark's FULL query CUDA graphs after patching `_sample_sequential`."""
+    qcm = getattr(speculator, "query_cudagraph_manager", None)
+    if qcm is not None and hasattr(speculator, "capture"):
+        qcm.graphs.clear()
+        qcm._graphs_captured = False
+        speculator.capture()
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+
+
 def install_coupled_gumbel_dspark(runner: Any) -> None:
     """Couple Inkling2DSparkSpeculator + target verification to Position-Fixed Gumbel-Max (§17.1).
 
@@ -600,6 +629,8 @@ def install_coupled_gumbel_dspark(runner: Any) -> None:
                 self_s.draft_tokens[:num_reqs, i] = prev
 
         speculator._sample_sequential = types.MethodType(_coupled_sample_seq, speculator)
+        # Re-capture DSpark's FULL CUDA graphs so the patched `_sample_sequential` runs in-graph!
+        _recapture_speculator_graphs(speculator)
 
     if getattr(runner, "rejection_sampler", None) is not None:
         orig_rs = runner.rejection_sampler
@@ -1218,6 +1249,8 @@ class InklingTwoStageCUDAGraphController:
                     ctrl._draft_probs_gpu[:num_reqs, i] = p_chosen.squeeze(-1)
 
             runner.speculator._sample_sequential = types.MethodType(_prob_capture_seq, runner.speculator)
+            # Re-capture DSpark FULL CUDA graphs so `ctrl._draft_probs_gpu` is populated on every step!
+            _recapture_speculator_graphs(runner.speculator)
 
         # 2. Wrap `cudagraph_manager.run_fullgraph` to intercept `(B, q_A)` FULL CUDA graph replays
         if self.enable_shedding and getattr(runner, "cudagraph_manager", None) is not None:
@@ -1275,10 +1308,16 @@ class InklingTwoStageCUDAGraphController:
                             compact_ib = ctrl._build_compact_input_batch(st.input_batch, b, q_b, keep_k_list)
                             ctrl.stage_b_graphs[(b, q_b)].replay()
                             t_b = b * q_b
-                            st.input_batch = compact_ib
-                            st.hidden_states = ctrl._out_hidden[:t_b]
-                            if ctrl._has_aux:
-                                st.aux_hidden_states = [ax[:t_b] for ax in ctrl._out_aux]
+                            # ExecuteModelState is an immutable NamedTuple in vLLM v0.35 ModelRunnerV2!
+                            runner.execute_model_state = st._replace(
+                                input_batch=compact_ib,
+                                hidden_states=ctrl._out_hidden[:t_b],
+                                aux_hidden_states=(
+                                    [ax[:t_b] for ax in ctrl._out_aux]
+                                    if ctrl._has_aux
+                                    else st.aux_hidden_states
+                                ),
+                            )
                 return out
 
             # NOTE: Look at `model_runner.py:2229`: `assert isinstance(model_output, tuple)` runs BEFORE
@@ -1440,18 +1479,20 @@ def _run_single_mode_worker(
     k_draft = 0 if is_ar else (4 if is_k4 else 7)
     q_a = 1 + k_draft
 
-    # Build speculative_config so vLLM natively captures FULL decode graphs for q=1 AND q=1+k!
+    # Build speculative_config so vLLM natively captures FULL decode graphs for BOTH q=1 AND q=1+k!
+    # Crucially, max_num_seqs MUST be >= the upper bound of the 0-draft range so `get_decode_cudagraph_query_lens`
+    # does NOT clip out q=1!
+    spec_max_b = max(16, max_b)
+    eff_max_num_seqs = spec_max_b + 2 if not is_ar else spec_max_b
     spec_cfg: dict[str, Any] | None = None
     if not is_ar:
         spec_cfg = {
             "method": "dspark",
             "num_speculative_tokens": 7,
-            # Listing 0 and k_draft in num_speculative_tokens_per_batch_size ensures vLLM
-            # captures BOTH q=1 (AR brake target!) and q=1+k_draft FULL CUDA Graphs!
             "num_speculative_tokens_per_batch_size": (
-                [[1, 1, 7], [2, max(16, max_b), 4], [max(16, max_b) + 1, max(16, max_b) + 2, 0]]
+                [[1, 1, 7], [2, spec_max_b, 4], [spec_max_b + 1, eff_max_num_seqs, 0]]
                 if base_mode == "two_stage_batch_aware"
-                else [[1, max(16, max_b), k_draft], [max(16, max_b) + 1, max(16, max_b) + 2, 0]]
+                else [[1, spec_max_b, k_draft], [spec_max_b + 1, eff_max_num_seqs, 0]]
             ),
         }
 
@@ -1463,7 +1504,7 @@ def _run_single_mode_worker(
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
         async_scheduling=False,  # Synchronous scheduling so Pre-Entry Brake applies immediately!
-        max_num_seqs=max(16, max_b),
+        max_num_seqs=eff_max_num_seqs,
         max_model_len=max_model_len,
         max_num_batched_tokens=max(8192, max_model_len * 8),
         gpu_memory_utilization=float(cfg.get("gpu_memory_utilization", 0.72)),
@@ -1560,7 +1601,7 @@ def _run_single_mode_worker(
     if run_b1_prompts:
         for idx_p, row in enumerate(encoded):
             if brake_obj is not None:
-                brake_obj.reset()
+                brake_obj.reset_request()
             req_seed = seed + idx_p * 17 if is_gumbel else seed
             sp = SamplingParams(temperature=temperature, max_tokens=max_new_tokens, ignore_eos=True, seed=req_seed)
             torch.cuda.synchronize()
@@ -1603,7 +1644,7 @@ def _run_single_mode_worker(
             prefill_reps, decode_reps, total_reps, dec_toks_reps = [], [], [], []
             for rep in range(batch_repeats):
                 if brake_obj is not None:
-                    brake_obj.reset()
+                    brake_obj.reset_request()
                 batch_in = [
                     {"prompt_token_ids": encoded[(rep * b + j) % len(encoded)]["prompt_token_ids"]}
                     for j in range(b)
@@ -1646,11 +1687,14 @@ def _run_single_mode_worker(
                 }
             )
 
+    cg_mgr = getattr(runner, "cudagraph_manager", None)
+    captured_q_lens = sorted(set(int(k[0]) for k in getattr(cg_mgr, "_decode_descs", {}).keys()))
     payload = {
         "mode": mode,
         "temperature": temperature,
         "gumbel_exact": is_gumbel,
         "k_draft": k_draft,
+        "captured_decode_q_lens": captured_q_lens,
         "parity_max_diff": ctrl.parity_max_diff,
         "bucket_counts": ctrl.bucket_counts,
         "shed_steps_total": ctrl.shed_steps_total,
@@ -1695,10 +1739,13 @@ def summarize_p0b_results(
         tot_dec_toks = sum(float(r["decode_tokens"]) for r in sub)
         agg_tpot = tot_dec_ms / max(1.0, tot_dec_toks)
 
-        # Exact token-for-token parity against matching AR baseline
+        # Exact token-for-token parity against BOTH matching AR baseline and official DSpark k=7
         exact_reqs = 0
         exact_toks = 0
         total_toks = 0
+        exact_k7_reqs = 0
+        exact_k7_toks = 0
+        total_k7_toks = 0
         ar_tpots, k7_tpots, k4_tpots = [], [], []
         for r in sub:
             rid = r["request_id"]
@@ -1713,6 +1760,13 @@ def summarize_p0b_results(
                     exact_reqs += 1
                 ar_tpots.append(float(ar_by_req[rid]["decode_ms_per_tok"]))
             if rid in k7_by_req:
+                k7_t = k7_by_req[rid]["token_ids"]
+                my_t = r["token_ids"]
+                n_cmp = min(len(k7_t), len(my_t))
+                exact_k7_toks += sum(1 for a, b in zip(k7_t[:n_cmp], my_t[:n_cmp]) if a == b)
+                total_k7_toks += max(len(k7_t), len(my_t))
+                if k7_t == my_t:
+                    exact_k7_reqs += 1
                 k7_tpots.append(float(k7_by_req[rid]["decode_ms_per_tok"]))
             if rid in k4_by_req:
                 k4_tpots.append(float(k4_by_req[rid]["decode_ms_per_tok"]))
@@ -1764,6 +1818,8 @@ def summarize_p0b_results(
             "diff_vs_k4_ms_ci": paired_bootstrap_diff(tpots, k4_tpots, seed=seed) if len(k4_tpots) == len(tpots) else None,
             "exact_req_match_rate": float(exact_reqs / max(1, len(sub))),
             "exact_tok_match_rate": float(exact_toks / max(1, total_toks)),
+            "exact_req_match_vs_k7_rate": float(exact_k7_reqs / max(1, len(k7_tpots))) if k7_tpots else None,
+            "exact_tok_match_vs_k7_rate": float(exact_k7_toks / max(1, total_k7_toks)) if total_k7_toks else None,
             "by_domain": by_dom,
         }
 
@@ -1779,8 +1835,11 @@ def summarize_p0b_results(
         modes_summary[m] = {
             "temperature": pay["temperature"],
             "gumbel_exact": pay["gumbel_exact"],
+            "captured_decode_q_lens": pay.get("captured_decode_q_lens"),
             "parity_max_diff": pay["parity_max_diff"],
             "bucket_counts": pay["bucket_counts"],
+            "brake_decisions": pay.get("brake_decisions", 0),
+            "brake_skips": pay.get("brake_skips", 0),
             "brake_rate": pay["brake_rate"],
             "eval_split": _agg_split(pay["b1_rows"], "eval", ar_by_req, k7_by_req, k4_by_req),
             "all_requests": _agg_split(pay["b1_rows"], None, ar_by_req, k7_by_req, k4_by_req),
