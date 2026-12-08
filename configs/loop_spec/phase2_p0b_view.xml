@@ -1,0 +1,15 @@
+<signal name="two_stage_decode_ms_per_tok" label="Two-Stage decode TPOT" unit="ms/tok" digits="3" better="lower" />
+<signal name="k7_decode_ms_per_tok" label="Official DSpark k=7 TPOT" unit="ms/tok" digits="3" better="lower" />
+<signal name="k4_decode_ms_per_tok" label="Static best k=4 TPOT" unit="ms/tok" digits="3" better="lower" />
+<signal name="ar_decode_ms_per_tok" label="Native AR TPOT" unit="ms/tok" digits="3" better="lower" />
+<signal name="two_stage_speedup_vs_ar" label="Two-Stage speedup vs AR" unit="x" digits="3" better="higher" />
+<signal name="two_stage_gain_vs_k7_pct" label="Two-Stage gain vs k=7" unit="%" digits="2" sign="true" better="higher" />
+<signal name="two_stage_gain_vs_k4_pct" label="Two-Stage gain vs k=4" unit="%" digits="2" sign="true" better="higher" />
+<signal name="b4_throughput_gain_vs_k7_pct" label="B=4 throughput gain vs k=7" unit="%" digits="2" sign="true" better="higher" />
+<signal name="zero_probe_causal_auroc" label="Zero-overhead probe causal AUROC" digits="3" better="higher" />
+<signal name="exact_parity_all_modes" label="Exact token parity (100%)" digits="0" labels='{"1":"exact","0":"mismatch"}' />
+<signal name="worker_decode_ms_per_tok" label="Worker decode TPOT" unit="ms/tok" digits="3" better="lower" />
+<view headline="two_stage_decode_ms_per_tok worker_decode_ms_per_tok">
+  <stats of="two_stage_decode_ms_per_tok k7_decode_ms_per_tok k4_decode_ms_per_tok ar_decode_ms_per_tok two_stage_speedup_vs_ar two_stage_gain_vs_k7_pct two_stage_gain_vs_k4_pct b4_throughput_gain_vs_k7_pct zero_probe_causal_auroc exact_parity_all_modes" />
+  <chart phase="run_modes" title="Measured real decode TPOT across modes" y="worker_decode_ms_per_tok" ghost="false" />
+</view>

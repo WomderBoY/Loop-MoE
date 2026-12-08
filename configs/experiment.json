@@ -1,6 +1,6 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "phase2_p0a_probe_brake",
+  "stage": "phase2_p0b_engine",
   "model": "inkling",
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "assets": [
@@ -18,8 +18,8 @@
   "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
   "h1": {
     "layers": [0, 6, 11, 17, 20, 23],
-    "tokens": [1, 2, 4, 8, 16, 32],
-    "union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
+    "tokens": [1, 2, 4, 8, 16],
+    "union_grid": [8, 16, 24, 32, 48, 64],
     "warmup": 6,
     "repeats": 20,
     "flush_mib": 256
@@ -46,32 +46,29 @@
     "probability_threshold": 0.5,
     "generation_threshold": 0.1
   },
-  "phase2_p0a": {
+  "phase2_p0b": {
+    "suite": "p0b1_b1_ablations",
     "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
+    "p0a_summary_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/p0a_summary.json",
+    "pre_entry_brake_policy_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/pre_entry_brake_policy.json",
     "per_domain": 32,
+    "eval_split_only": "eval",
     "max_new_tokens": 128,
-    "cv_folds": 5,
-    "epochs": 24,
-    "batch_size": 256,
-    "rank": 128,
-    "mlp_hidden": 128,
-    "dropout": 0.25,
-    "probe_modes": [
-      "draft_prob_only",
-      "scalar_no_readout",
-      "scalar_with_readout",
-      "linear_pair",
-      "bottleneck_parent_only",
-      "bottleneck_child_only",
-      "bilinear_residual",
-      "bottleneck_pair_mlp",
-      "bottleneck_pair_plus_readout"
-    ],
-    "cold_layers": [0, 6, 11, 17, 20, 23],
-    "cold_tokens": [1, 2, 4, 8, 16, 32],
-    "cold_union_grid": [8, 12, 16, 20, 24, 32, 48, 64, 96],
-    "cold_warmup": 6,
-    "cold_repeats": 20,
-    "flush_mib": 256
+    "temperature": 0.0,
+    "batch_sizes": [1],
+    "batch_repeats": 1,
+    "run_b1_prompts": true,
+    "probe_policy_mode": "bayes_tpot",
+    "probe_cost_scale": 1.0,
+    "draft_prob_threshold": 0.25,
+    "modes": [
+      "ar_greedy",
+      "dspark_k7",
+      "dspark_k4",
+      "draft_prob_trunc",
+      "pre_entry_brake_only",
+      "mid_loop_shedding_only",
+      "two_stage_full"
+    ]
   }
 }

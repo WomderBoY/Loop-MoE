@@ -1,0 +1,74 @@
+{
+  "idea": "loop_moe_spec",
+  "stage": "phase2_p0b_engine",
+  "model": "inkling",
+  "local_dir": "thinkingmachines__Inkling-2-Mini",
+  "assets": [
+    "inkling2_mini"
+  ],
+  "need_xllm": false,
+  "seed": 20261205,
+  "min_vram_mib": 32000,
+  "gpu_wait_for_sibling_sec": 3600,
+  "max_model_len": 2048,
+  "gpu_memory_utilization": 0.72,
+  "verification_early_exit": false,
+  "node_buckets": [1, 2, 4, 8, 12, 16],
+  "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "h1": {
+    "layers": [0, 6, 11, 17, 20, 23],
+    "tokens": [1, 2, 4, 8, 16],
+    "union_grid": [8, 16, 24, 32, 48, 64],
+    "warmup": 6,
+    "repeats": 20,
+    "flush_mib": 256
+  },
+  "head": {
+    "width": 512,
+    "heads": 8,
+    "depth": 2,
+    "horizon": 4,
+    "gate_width": 256,
+    "shallow_depth": 0,
+    "context_window": 32,
+    "train_window": 16,
+    "epochs": 3,
+    "learning_rate": 0.0001,
+    "gate_epochs": 3,
+    "gate_learning_rate": 0.001
+  },
+  "replay": {
+    "cap": 12,
+    "positions_per_request": 8,
+    "stride": 4,
+    "root_width": 2,
+    "probability_threshold": 0.5,
+    "generation_threshold": 0.1
+  },
+  "phase2_p0b": {
+    "suite": "p0b2_batch_and_gumbel",
+    "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
+    "p0a_summary_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/p0a_summary.json",
+    "pre_entry_brake_policy_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/pre_entry_brake_policy.json",
+    "per_domain": 32,
+    "eval_split_only": "eval",
+    "max_new_tokens": 128,
+    "temperature": 0.0,
+    "gumbel_temperature": 0.6,
+    "batch_sizes": [1, 2, 4, 8, 16],
+    "batch_repeats": 5,
+    "run_b1_prompts": false,
+    "probe_policy_mode": "bayes_tpot",
+    "probe_cost_scale": 1.0,
+    "modes": [
+      "ar_greedy",
+      "dspark_k7",
+      "dspark_k4",
+      "two_stage_batch_aware",
+      "ar_gumbel",
+      "dspark_k7_gumbel",
+      "two_stage_full_gumbel"
+    ]
+  }
+}
