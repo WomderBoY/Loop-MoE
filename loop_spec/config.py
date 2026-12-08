@@ -60,6 +60,8 @@ def load(path):
         raise ValueError(
             "Dynamic stopping is draft-only; verification must run all loops"
         )
+    if cfg.get("stage") == "phase2_p1_oracle":
+        return cfg
     if cfg.get("node_buckets") != sorted(set(cfg.get("node_buckets", []))):
         raise ValueError("Buckets must be sorted and unique")
     if not cfg["node_buckets"] or cfg["node_buckets"][0] != 1:

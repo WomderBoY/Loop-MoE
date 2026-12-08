@@ -22,6 +22,8 @@ printf '[spec-run] commit=%s host=%s model_dir=%s out_dir=%s\n' "${ORX_COMMIT:-m
 import json, sys
 from loop_spec.preflight import reserve_gpu
 cfg = json.load(open(sys.argv[1]))
+if cfg["stage"] == "phase2_p1_oracle":
+    sys.exit(0)
 if int(cfg.get("gpu_wait_for_sibling_sec", 0)) > 0:
     # Fast non-blocking sanity check: at least one GPU must be idle OR held by our own sibling lock
     from loop_research.gpu_utils import GPULock, query_gpus
@@ -62,7 +64,6 @@ if [[ -f "$SPEC_ENV_DIR/resolved-requirements.txt" ]]; then
   cp "$SPEC_ENV_DIR/resolved-requirements.txt" "$OUT_DIR/resolved-requirements.txt"
 fi
 printf '::orx:: {"phase":"setup","step":1,"of":1}\n'
-# Downloads are an explicit separate preparation step, so launching cannot silently
-# replace shared model weights. CLI fails on a missing model directory.
+# Downloads are a separate preparation step for stages that use model weights.
 PYTHONUNBUFFERED=1 "$PYTHON_BIN" -m loop_spec.cli --config "$CONFIG_PATH" \
   --model-dir "$MODEL_DIR" --xllm-loop-dir "$XLLM_LOOP_DIR" --out-dir "$OUT_DIR"

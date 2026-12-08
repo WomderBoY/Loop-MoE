@@ -1,0 +1,9 @@
+<signal name="chain_oracle_net_gain_pct" label="Best chain oracle gain" unit="%" digits="2" sign="true" better="higher" />
+<signal name="tree_w2_oracle_net_gain_pct" label="Width-2 tree oracle gain" unit="%" digits="2" sign="true" better="higher" />
+<signal name="tree_w3_oracle_net_gain_pct" label="Width-3 tree oracle gain" unit="%" digits="2" sign="true" better="higher" />
+<signal name="tree_w4_oracle_net_gain_pct" label="Width-4 tree oracle gain" unit="%" digits="2" sign="true" better="higher" />
+<signal name="go_nogo_verdict" label="Decision" digits="0" labels='{"0":"Close intra-step selection","1":"Keep tree only","2":"Go"}' />
+<view headline="chain_oracle_net_gain_pct">
+  <stats of="chain_oracle_net_gain_pct tree_w2_oracle_net_gain_pct tree_w3_oracle_net_gain_pct tree_w4_oracle_net_gain_pct go_nogo_verdict" />
+  <text>Inkling modeled wall-clock gains use E1-calibrated costs and exact slot-1 outcomes.</text>
+</view>

@@ -1,0 +1,14 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "environment"},
+    {"phase": "load_inputs", "of": 3, "unit": "models"},
+    {"phase": "oracle_analysis", "of": 3, "unit": "models"},
+    {"phase": "e3_benchmark", "of": 1, "unit": "model"},
+    {"phase": "summarize", "of": 1, "unit": "summary"}
+  ],
+  "brief": {
+    "question": "At zero prediction latency, how much modeled wall-clock time can expert-aware chain and tree selection save on saved Phase 1 traces?",
+    "healthy": "All three trace/probe joins finish, with warm and E1-calibrated expert costs and a request-held-out Inkling predictor comparison. The decision uses exact Inkling slot-1 outcomes and modeled wall-clock gains.",
+    "worth_a_flag": "Missing or duplicate trace keys, accepted-prefix mismatch, absent calibration/eval probes, or nonpositive E1 calibration delta."
+  }
+}

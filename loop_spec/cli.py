@@ -1,4 +1,4 @@
-"""Entry point. validate/replay/h4 do not import or run a model."""
+"""Entry point for model probes and offline trace analyses."""
 
 from __future__ import annotations
 import argparse
@@ -43,6 +43,7 @@ def parser():
             "phase1_inkling_trace",
             "phase1_inkling_e8",
             "phase1_ifm",
+            "phase2_p1_oracle",
         ],
     )
     p.add_argument("--model-dir", default="models")
@@ -121,6 +122,13 @@ def main(argv=None):
         write(out / "h4.json", route_prediction(trace_dir, cfg))
         return
     from .preflight import reserve_gpu, provenance
+
+    if stage == "phase2_p1_oracle":
+        from .phase2.p1_oracle_check import run_phase2_p1_oracle
+
+        write(out / "provenance.json", {**provenance(cfg), "stage": stage, "device": "cpu"})
+        run_phase2_p1_oracle(cfg, out)
+        return
 
     with reserve_gpu(cfg) as device:
         import torch

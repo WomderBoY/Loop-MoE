@@ -1,27 +1,35 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "phase1_inkling_e8",
-  "model": "inkling",
-  "local_dir": "thinkingmachines__Inkling-2-Mini",
-  "assets": ["inkling2_mini"],
-  "need_xllm": false,
+  "stage": "phase2_p1_oracle",
+  "model": "ifm_ouro",
   "seed": 20261205,
-  "min_vram_mib": 32000,
+  "min_vram_mib": 0,
   "gpu_wait_for_sibling_sec": 3600,
-  "max_model_len": 2048,
-  "gpu_memory_utilization": 0.72,
-  "verification_early_exit": false,
-  "node_buckets": [1, 2, 4, 8, 12, 16],
-  "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
-  "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
-  "h1": {"layers": [6, 17], "tokens": [8], "union_grid": [8, 16], "warmup": 4, "repeats": 10, "flush_mib": 256},
-  "head": {"width": 512, "heads": 8, "depth": 2, "horizon": 4, "gate_width": 256, "shallow_depth": 0, "context_window": 32, "train_window": 16, "epochs": 3, "learning_rate": 0.0001, "gate_epochs": 3, "gate_learning_rate": 0.001},
-  "replay": {"cap": 12, "positions_per_request": 8, "stride": 4, "root_width": 2, "probability_threshold": 0.5, "generation_threshold": 0.1},
-  "phase1_e8": {
-    "per_domain": 16,
-    "max_new_tokens": 96,
-    "steps_per_req": 4,
-    "max_steps": 144,
-    "sample_step_indices": [2, 6, 12, 20]
+  "phase2_p1": {
+    "bootstrap_resamples": 1500,
+    "inkling_e1_summary": "/data1/shared/wangbangyuan/runs/0a2f83b8-59f5-409a-9861-408ae393fbfe/e1_summary.json",
+    "models": {
+      "inkling": {
+        "trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
+        "probes": "/data1/shared/wangbangyuan/runs/90c8e9c9-a4c0-4233-9c87-190416f1520a/e8_probes_inkling.pt",
+        "hardware": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/inkling_hw_cost_model.json",
+        "expected_requests": 96,
+        "expected_probes": 144
+      },
+      "ifm_ouro": {
+        "trace_dir": "/data1/shared/wangbangyuan/runs/8189b201-a126-4615-8f89-f3e10774aca4/traces",
+        "probes": "/data1/shared/wangbangyuan/runs/fb35ead5-37b9-4a9e-b6b5-6068da663b7e/e8_probes.pt",
+        "hardware": "/data1/shared/wangbangyuan/runs/fb35ead5-37b9-4a9e-b6b5-6068da663b7e/ifm_ouro_hw_cost_model.json",
+        "expected_requests": 72,
+        "expected_probes": 192
+      },
+      "ifm_huginn": {
+        "trace_dir": "/data1/shared/wangbangyuan/runs/4cb3945d-59d5-41ce-8bc6-7312521974aa/traces",
+        "probes": "/data1/shared/wangbangyuan/runs/0b803a54-fc3a-44f2-b817-e7a036660d50/e8_probes.pt",
+        "hardware": "/data1/shared/wangbangyuan/runs/0b803a54-fc3a-44f2-b817-e7a036660d50/ifm_huginn_hw_cost_model.json",
+        "expected_requests": 72,
+        "expected_probes": 192
+      }
+    }
   }
 }

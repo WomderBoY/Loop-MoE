@@ -7,7 +7,26 @@ cd "$ROOT_DIR"
 CONFIG_PATH="${CONFIG_PATH:-configs/loop_spec/inkling.json}"
 BASE_PYTHON="${BASE_PYTHON:-$(command -v python3)}"
 MODEL_KIND="$("$BASE_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' "$CONFIG_PATH")"
+STAGE="$("$BASE_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "$CONFIG_PATH")"
 SPEC_ENV_DIR="${SPEC_ENV_DIR:-$ROOT_DIR/.venv-spec-$MODEL_KIND}"
+if [[ "$STAGE" == phase2_p1_oracle ]]; then
+  for SPEC_PYTHON in "$HOME/loop-moe-env/bin/python" "$SPEC_ENV_DIR/bin/python" "$BASE_PYTHON"; do
+    if [[ -x "$SPEC_PYTHON" ]] && "$SPEC_PYTHON" -c 'import torch, numpy' >/dev/null 2>&1; then
+      mkdir -p "$SPEC_ENV_DIR"
+      printf '%s\n' "$SPEC_PYTHON" > "$SPEC_ENV_DIR/python_bin.txt"
+      "$SPEC_PYTHON" -m pip freeze > "$SPEC_ENV_DIR/resolved-requirements.txt" 2>/dev/null || true
+      printf '[spec-setup] CPU analysis environment: %s\n' "$SPEC_PYTHON"
+      exit 0
+    fi
+  done
+  "$BASE_PYTHON" -m venv "$SPEC_ENV_DIR"
+  SPEC_PYTHON="$SPEC_ENV_DIR/bin/python"
+  "$SPEC_PYTHON" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+  "$SPEC_PYTHON" -m pip install numpy
+  printf '%s\n' "$SPEC_PYTHON" > "$SPEC_ENV_DIR/python_bin.txt"
+  "$SPEC_PYTHON" -m pip freeze > "$SPEC_ENV_DIR/resolved-requirements.txt"
+  exit 0
+fi
 # uv is a standalone installer; using its binary does not share the old venv.
 UV_BIN="$(command -v uv || true)"
 if [[ -z "$UV_BIN" && -x "$HOME/inkling-vllm-env/bin/uv" ]]; then

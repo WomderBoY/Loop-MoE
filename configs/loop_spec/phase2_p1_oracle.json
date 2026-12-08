@@ -1,0 +1,35 @@
+{
+  "idea": "loop_moe_spec",
+  "stage": "phase2_p1_oracle",
+  "model": "ifm_ouro",
+  "seed": 20261205,
+  "min_vram_mib": 0,
+  "gpu_wait_for_sibling_sec": 3600,
+  "phase2_p1": {
+    "bootstrap_resamples": 1500,
+    "inkling_e1_summary": "/data1/shared/wangbangyuan/runs/0a2f83b8-59f5-409a-9861-408ae393fbfe/e1_summary.json",
+    "models": {
+      "inkling": {
+        "trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
+        "probes": "/data1/shared/wangbangyuan/runs/90c8e9c9-a4c0-4233-9c87-190416f1520a/e8_probes_inkling.pt",
+        "hardware": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/inkling_hw_cost_model.json",
+        "expected_requests": 96,
+        "expected_probes": 144
+      },
+      "ifm_ouro": {
+        "trace_dir": "/data1/shared/wangbangyuan/runs/8189b201-a126-4615-8f89-f3e10774aca4/traces",
+        "probes": "/data1/shared/wangbangyuan/runs/fb35ead5-37b9-4a9e-b6b5-6068da663b7e/e8_probes.pt",
+        "hardware": "/data1/shared/wangbangyuan/runs/fb35ead5-37b9-4a9e-b6b5-6068da663b7e/ifm_ouro_hw_cost_model.json",
+        "expected_requests": 72,
+        "expected_probes": 192
+      },
+      "ifm_huginn": {
+        "trace_dir": "/data1/shared/wangbangyuan/runs/4cb3945d-59d5-41ce-8bc6-7312521974aa/traces",
+        "probes": "/data1/shared/wangbangyuan/runs/0b803a54-fc3a-44f2-b817-e7a036660d50/e8_probes.pt",
+        "hardware": "/data1/shared/wangbangyuan/runs/0b803a54-fc3a-44f2-b817-e7a036660d50/ifm_huginn_hw_cost_model.json",
+        "expected_requests": 72,
+        "expected_probes": 192
+      }
+    }
+  }
+}
