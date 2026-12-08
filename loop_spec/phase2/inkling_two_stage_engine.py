@@ -593,9 +593,9 @@ def install_coupled_gumbel_dspark(runner: Any) -> None:
       3. Target verification uses `verify_position_fixed_gumbel_exact` — NEVER residual
          `(p - q)_+` rejection sampling, so data-dependent Loop-1 shedding stays 100% lossless!
     """
+    from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
     from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
-    from vllm.v1.worker.gpu.sample.top_k_top_p import apply_top_k_top_p
     from vllm.v1.worker.gpu.spec_decode.rejection_sampler import gather_draft_sampled
 
     if getattr(runner, "sampler", None) is not None:
@@ -1543,8 +1543,11 @@ def _run_single_mode_worker(
         if p0b.get("probe_survival_threshold") is not None:
             probe_obj.survival_threshold.fill_(float(p0b["probe_survival_threshold"]))
 
+    use_brake_in_batch_aware = bool(p0b.get("enable_brake_in_batch_aware", False))
     brake_obj: PreEntryBrakeController | None = None
-    if base_mode in ("pre_entry_brake_only", "two_stage_full", "two_stage_batch_aware"):
+    if base_mode in ("pre_entry_brake_only", "two_stage_full") or (
+        base_mode == "two_stage_batch_aware" and use_brake_in_batch_aware
+    ):
         assert brake_policy_path is not None and brake_policy_path.exists()
         bpol = json.loads(brake_policy_path.read_text())
         brake_obj = PreEntryBrakeController(
@@ -1554,9 +1557,13 @@ def _run_single_mode_worker(
 
     # Attach controller (captures Stage-A/B FULL CUDA Graphs & runs §17.4 parity check for shedding modes,
     # and wires single-pass CUDA-event TTFT timer for ALL modes including AR & DSpark baselines!)
-    # For `two_stage_batch_aware`: at B=1 runs full Two-Stage (Brake + Shedding q_A=8->q_B in {1,2,4,8}),
-    # while at B>=2 runs optimal k=4 cap (capturing B=1 two-stage graphs cleanly!).
-    ctrl_mode = "two_stage_full" if base_mode == "two_stage_batch_aware" else base_mode
+    # For `two_stage_batch_aware`: at B=1 runs Loop-1 Mid-Loop Shedding (q_A=8->q_B in {1,2,4,8}),
+    # while at B>=2 runs MoE-union-bounded k=4 cap (capturing B=1 two-stage graphs cleanly!).
+    ctrl_mode = (
+        ("two_stage_full" if use_brake_in_batch_aware else "mid_loop_shedding_only")
+        if base_mode == "two_stage_batch_aware"
+        else base_mode
+    )
     shed_capture_bs = (
         (1,)
         if base_mode == "two_stage_batch_aware"
@@ -1955,9 +1962,17 @@ def run_phase2_p0b(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict
         return float(es.get("decode_ms_per_tok", 0.0))
 
     best_ours = (
-        "two_stage_full"
-        if "two_stage_full" in m_sum
-        else ("two_stage_full_gumbel" if "two_stage_full_gumbel" in m_sum else modes[-1])
+        "mid_loop_shedding_only"
+        if "mid_loop_shedding_only" in m_sum
+        else (
+            "mid_loop_shedding_only_gumbel"
+            if "mid_loop_shedding_only_gumbel" in m_sum
+            else (
+                "two_stage_full"
+                if "two_stage_full" in m_sum
+                else ("two_stage_full_gumbel" if "two_stage_full_gumbel" in m_sum else modes[-1])
+            )
+        )
     )
     ours_ev = m_sum[best_ours]["eval_split"] or m_sum[best_ours]["all_requests"]
     all_exact = 1 if all(

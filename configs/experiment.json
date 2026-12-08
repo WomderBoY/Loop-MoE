@@ -62,11 +62,12 @@
     "probe_policy_mode": "bayes_tpot",
     "probe_cost_scale": 1.0,
     "brake_threshold_override": 0.45,
+    "enable_brake_in_batch_aware": false,
     "modes": [
-      "two_stage_batch_aware",
-      "two_stage_full_gumbel",
+      "mid_loop_shedding_only_gumbel",
       "dspark_k7_gumbel",
       "ar_gumbel",
+      "two_stage_batch_aware",
       "dspark_k7",
       "dspark_k4",
       "ar_greedy"
