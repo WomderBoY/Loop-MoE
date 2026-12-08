@@ -121,12 +121,27 @@ class Phase2P0BTests(unittest.TestCase):
             "request_id": "r0", "domain": "text", "calib_split": "eval",
             "decode_ms": 500.0, "decode_tokens": 100, "decode_ms_per_tok": 5.0, "token_ids": [1, 2, 3],
         }
-        dummy_ar = {**dummy_row, "decode_ms": 900.0, "decode_ms_per_tok": 9.0}
-        pay_ar = {"temperature": 0.0, "gumbel_exact": False, "parity_max_diff": None, "bucket_counts": {}, "brake_rate": 0.0, "b1_rows": [dummy_ar], "batch_rows": []}
-        pay_ts = {**pay_ar, "b1_rows": [dummy_row]}
-        s = summarize_p0b_results({"ar_greedy": pay_ar, "two_stage_full": pay_ts}, ar_mode="ar_greedy")
-        self.assertAlmostEqual(s["modes"]["two_stage_full"]["eval_split"]["exact_req_match_rate"], 1.0)
-        self.assertAlmostEqual(s["modes"]["two_stage_full"]["eval_split"]["speedup_vs_ar"], 1.8)
+        dummy_row_1 = {
+            "request_id": "r1", "domain": "math", "calib_split": "eval",
+            "decode_ms": 400.0, "decode_tokens": 100, "decode_ms_per_tok": 4.0, "token_ids": [4, 5, 6],
+        }
+        dummy_ar = [{**dummy_row, "decode_ms": 900.0, "decode_ms_per_tok": 9.0}, {**dummy_row_1, "decode_ms": 900.0, "decode_ms_per_tok": 9.0}]
+        dummy_k7 = [{**dummy_row, "decode_ms": 550.0, "decode_ms_per_tok": 5.5}, {**dummy_row_1, "decode_ms": 420.0, "decode_ms_per_tok": 4.2}]
+        dummy_k4 = [{**dummy_row, "decode_ms": 540.0, "decode_ms_per_tok": 5.4}, {**dummy_row_1, "decode_ms": 460.0, "decode_ms_per_tok": 4.6}]
+        pay_ar = {"temperature": 0.0, "gumbel_exact": False, "parity_max_diff": None, "bucket_counts": {}, "brake_rate": 0.0, "b1_rows": dummy_ar, "batch_rows": []}
+        pay_k7 = {**pay_ar, "b1_rows": dummy_k7}
+        pay_k4 = {**pay_ar, "b1_rows": dummy_k4}
+        pay_ts = {**pay_ar, "b1_rows": [dummy_row, dummy_row_1]}
+        s = summarize_p0b_results(
+            {"ar_greedy": pay_ar, "dspark_k7": pay_k7, "dspark_k4": pay_k4, "mid_loop_shedding_only": pay_ts},
+            ar_mode="ar_greedy",
+        )
+        ev = s["modes"]["mid_loop_shedding_only"]["eval_split"]
+        self.assertAlmostEqual(ev["exact_req_match_rate"], 1.0)
+        self.assertAlmostEqual(ev["exact_req_match_vs_k7_rate"], 1.0)
+        self.assertAlmostEqual(ev["speedup_vs_ar"], 2.0)
+        self.assertIsNotNone(ev["diff_vs_k7_ms_ci"])
+        self.assertIsNotNone(ev["diff_vs_k4_ms_ci"])
 
 
 if __name__ == "__main__":
