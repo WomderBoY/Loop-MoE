@@ -41,6 +41,7 @@ def parser():
             "native_baseline",
             "phase1_e1",
             "phase1_inkling_trace",
+            "phase1_inkling_e8",
             "phase1_ifm",
         ],
     )
@@ -181,6 +182,11 @@ def main(argv=None):
             from .phase1.inkling_trace import run_phase1_inkling_trace
 
             run_phase1_inkling_trace(cfg, Path(args.model_dir) / cfg["local_dir"], out)
+            return
+        if stage == "phase1_inkling_e8":
+            from .phase1.inkling_e8 import run_phase1_inkling_e8
+
+            run_phase1_inkling_e8(cfg, Path(args.model_dir) / cfg["local_dir"], out)
             return
         if stage == "phase1_ifm":
             from .phase1.ifm_phase1 import run_phase1_ifm

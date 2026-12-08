@@ -452,52 +452,53 @@ def _benchmark_ifm_hw_cost_model(
     fit_rows: list[dict[str, Any]] = []
     x_cache: dict[int, torch.Tensor] = {}
 
-    for lid in layers:
-        views = engine.w_views[int(lid)]
-        if views is None:
-            continue
-        w1, w2, w3 = views
-        for tok in token_buckets:
-            if tok not in x_cache:
-                x_cache[tok] = torch.randn(tok, hidden, dtype=torch.bfloat16, device="cuda")
-            x = x_cache[tok]
-            weights = torch.full((tok, k_topk), 1.0 / k_topk, dtype=torch.bfloat16, device="cuda")
-            graphs: dict[int, Any] = {}
-            keep_alive = []
-            for union in union_grid:
-                if not (k_topk <= union <= min(tok * k_topk, n_exp)):
-                    continue
-                ids = torch.tensor(
-                    balanced_routes(tok, k_topk, union, n_exp, seed=seed + lid * 1000 + tok * 31 + union),
-                    device="cuda",
-                    dtype=torch.int32,
-                )
-                fn = lambda x=x, ids=ids, weights=weights, w1=w1, w2=w2, w3=w3: engine._triton_moe(
-                    x, ids, weights, w1, w2, w3
-                )
-                g, out = capture(fn, warmup)
-                graphs[int(union)] = g
-                keep_alive.append((fn, out, ids))
-            if not graphs:
+    with torch.no_grad():
+        for lid in layers:
+            views = engine.w_views[int(lid)]
+            if views is None:
                 continue
-            measured = time_graphs(graphs, repeats=repeats, seed=seed, cold=False)
-            rows_this = []
-            for u_str, m in measured.items():
-                u_int = int(u_str)
-                moe_points.append(
-                    {
-                        "layer": int(lid),
-                        "tokens": int(tok),
-                        "union": u_int,
-                        "median_us": float(m["median"]),
-                        "iqr_us": float(m["iqr"]),
-                        "p95_us": float(np.quantile(m["samples_us"], 0.95)),
-                    }
-                )
-                rows_this.append({"union": u_int, **m})
-            fit_rows.append({"layer": int(lid), "tokens": int(tok), "fit": fit_union_cost(rows_this)})
-            del graphs, keep_alive
-            torch.cuda.empty_cache()
+            w1, w2, w3 = views
+            for tok in token_buckets:
+                if tok not in x_cache:
+                    x_cache[tok] = torch.randn(tok, hidden, dtype=torch.bfloat16, device="cuda")
+                x = x_cache[tok]
+                weights = torch.full((tok, k_topk), 1.0 / k_topk, dtype=torch.bfloat16, device="cuda")
+                graphs: dict[int, Any] = {}
+                keep_alive = []
+                for union in union_grid:
+                    if not (k_topk <= union <= min(tok * k_topk, n_exp)):
+                        continue
+                    ids = torch.tensor(
+                        balanced_routes(tok, k_topk, union, n_exp, seed=seed + lid * 1000 + tok * 31 + union),
+                        device="cuda",
+                        dtype=torch.int32,
+                    )
+                    fn = lambda x=x, ids=ids, weights=weights, w1=w1, w2=w2, w3=w3: engine._triton_moe(
+                        x, ids, weights, w1, w2, w3
+                    )
+                    g, out = capture(fn, warmup)
+                    graphs[int(union)] = g
+                    keep_alive.append((fn, out, ids))
+                if not graphs:
+                    continue
+                measured = time_graphs(graphs, repeats=repeats, seed=seed, cold=False)
+                rows_this = []
+                for u_str, m in measured.items():
+                    u_int = int(u_str)
+                    moe_points.append(
+                        {
+                            "layer": int(lid),
+                            "tokens": int(tok),
+                            "union": u_int,
+                            "median_us": float(m["median"]),
+                            "iqr_us": float(m["iqr"]),
+                            "p95_us": float(np.quantile(m["samples_us"], 0.95)),
+                        }
+                    )
+                    rows_this.append({"union": u_int, **m})
+                fit_rows.append({"layer": int(lid), "tokens": int(tok), "fit": fit_union_cost(rows_this)})
+                del graphs, keep_alive
+                torch.cuda.empty_cache()
 
     # Measure non-MoE layer latency (exact layer.attention + ffn_norm at realistic cache_len=128)
     non_moe_us_by_stage: dict[str, dict[int, float]] = {"prelude": {}, "core": {}, "coda": {}}
@@ -507,39 +508,49 @@ def _benchmark_ifm_hw_cost_model(
         else {"prelude": 0, "core": 0, "coda": 27}
     )
     ctx_len = 128
-    for stage_name, rep_lid in stage_rep.items():
-        layer = model.layers[rep_lid]
-        # Build a realistic 128-token dummy KV cache by running prefill once
-        dummy_x = torch.randn(1, ctx_len, hidden, dtype=torch.bfloat16, device="cuda")
-        f_pre = model.rope.get_freqs_cis(0, ctx_len, dummy_x.device) if model.rope is not None else None
-        _, base_cache = layer.attention(dummy_x, f_pre, None, False, True, (None, None, 0))
-        for tok in token_buckets:
-            q_x = torch.randn(1, tok, hidden, dtype=torch.bfloat16, device="cuda")
-            f_dec = model.rope.get_freqs_cis(ctx_len, ctx_len + tok, q_x.device) if model.rope is not None else None
+    with torch.no_grad():
+        for stage_name, rep_lid in stage_rep.items():
+            layer = model.layers[rep_lid]
+            # Build a realistic 128-token dummy KV cache by running prefill once
+            dummy_x = torch.randn(1, ctx_len, hidden, dtype=torch.bfloat16, device="cuda")
+            f_pre = (
+                model.rope.get_freqs_cis(0, ctx_len, dummy_x.device).detach().clone()
+                if model.rope is not None
+                else None
+            )
+            _, base_cache = layer.attention(dummy_x, f_pre, None, False, True, (None, None, 0))
+            for tok in token_buckets:
+                q_x = torch.randn(1, tok, hidden, dtype=torch.bfloat16, device="cuda")
+                f_dec = (
+                    model.rope.get_freqs_cis(ctx_len, ctx_len + tok, q_x.device).detach().clone()
+                    if model.rope is not None
+                    else None
+                )
 
-            def _attn_fn(layer=layer, q_x=q_x, f_dec=f_dec, base_cache=base_cache):
-                y, _ = layer.attention(q_x, f_dec, None, False, True, base_cache)
-                return layer.moe.norm(y)
+                def _attn_fn(layer=layer, q_x=q_x, f_dec=f_dec, base_cache=base_cache):
+                    with torch.no_grad():
+                        y, _ = layer.attention(q_x, f_dec, None, False, True, base_cache)
+                        return layer.moe.norm(y)
 
-            try:
-                g, o = capture(_attn_fn, warmup)
-                m = time_graphs({tok: g}, repeats=repeats, seed=seed, cold=False)
-                non_moe_us_by_stage[stage_name][int(tok)] = float(m[str(tok)]["median"])
-                del g, o
-            except Exception:
-                # Fallback eager GPU event timing if SDPA flash op dislikes graph capture
-                ev0 = torch.cuda.Event(enable_timing=True)
-                ev1 = torch.cuda.Event(enable_timing=True)
-                for _ in range(warmup):
-                    _attn_fn()
-                ts = []
-                for _ in range(repeats):
-                    ev0.record()
-                    _attn_fn()
-                    ev1.record()
-                    torch.cuda.synchronize()
-                    ts.append(ev0.elapsed_time(ev1) * 1000.0)
-                non_moe_us_by_stage[stage_name][int(tok)] = float(np.median(ts))
+                try:
+                    g, o = capture(_attn_fn, warmup)
+                    m = time_graphs({tok: g}, repeats=repeats, seed=seed, cold=False)
+                    non_moe_us_by_stage[stage_name][int(tok)] = float(m[str(tok)]["median"])
+                    del g, o
+                except Exception:
+                    # Fallback eager GPU event timing if SDPA flash op dislikes graph capture
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    for _ in range(warmup):
+                        _attn_fn()
+                    ts = []
+                    for _ in range(repeats):
+                        ev0.record()
+                        _attn_fn()
+                        ev1.record()
+                        torch.cuda.synchronize()
+                        ts.append(ev0.elapsed_time(ev1) * 1000.0)
+                    non_moe_us_by_stage[stage_name][int(tok)] = float(np.median(ts))
 
     layer_slopes_t8: dict[int, float] = {}
     for fr in fit_rows:
@@ -636,7 +647,115 @@ def run_phase1_ifm(
     e8_max_steps = int(p1_cfg.get("e8_max_steps", 192))
     e8_steps_per_req = int(p1_cfg.get("e8_steps_per_req", 4))
 
-    with torch.inference_mode():
+    resume_src_str = p1_cfg.get("resume_traces_from_dir")
+    resumed_ok = False
+    if resume_src_str:
+        resume_root = Path(str(resume_src_str))
+        resume_trace_dir = resume_root / "traces"
+        resume_e8_path = resume_root / "e8_probes.pt"
+        expected_paths = [resume_trace_dir / f"{row['id']}.pt" for row in encoded_prompts]
+        if resume_e8_path.exists() and all(p.exists() for p in expected_paths):
+            print(
+                f"[phase1-ifm] Resuming {len(expected_paths)} saved traces + e8_probes from {resume_root}",
+                flush=True,
+            )
+            trace_dir = resume_trace_dir
+            for pt_path in expected_paths:
+                obj = torch.load(pt_path, map_location="cpu", weights_only=False)
+                c_routes = obj["committed_routes"]
+                if hasattr(c_routes, "numpy"):
+                    c_routes = c_routes.numpy()
+                c_flags = obj["committed_accept_flags"]
+                if hasattr(c_flags, "tolist"):
+                    c_flags = [bool(x) for x in c_flags.tolist()]
+                committed_traces.append(
+                    {
+                        "request_id": obj["request_id"],
+                        "domain": obj["domain"],
+                        "calib_split": obj["calib_split"],
+                        "routes": c_routes,
+                        "accept_flags": c_flags,
+                    }
+                )
+                for st in obj["verify_steps"]:
+                    r_arr = st["routes"].numpy() if hasattr(st["routes"], "numpy") else st["routes"]
+                    e_arr = st["gate_entropy"].numpy() if hasattr(st["gate_entropy"], "numpy") else st["gate_entropy"]
+                    m_arr = st["gate_margin"].numpy() if hasattr(st["gate_margin"], "numpy") else st["gate_margin"]
+                    all_verify_steps.append(
+                        {
+                            "request_id": obj["request_id"],
+                            "domain": obj["domain"],
+                            "calib_split": obj["calib_split"],
+                            "step_idx": int(st["step_idx"]),
+                            "draft_k": int(st["draft_k"]),
+                            "accepted_len": int(st["accepted_len"]),
+                            "committed_len": int(st["accepted_len"]) + 1,
+                            "draft_tokens": list(st["draft_tokens"]),
+                            "draft_probs": list(st["draft_probs"]),
+                            "routes": r_arr,
+                            "gate_entropy": e_arr,
+                            "gate_margin": m_arr,
+                            "readout_by_loop": st["readout_by_loop"],
+                        }
+                    )
+            e8_probes = torch.load(resume_e8_path, map_location="cpu", weights_only=False)
+            # Measure exact draft overhead + 6-request losslessness verification (~30s total)
+            with torch.inference_mode():
+                for idx, row in enumerate(encoded_prompts[:6]):
+                    engine.reset()
+                    pre_out = engine.forward_full(row["prompt_token_ids"], capture_routing=False)
+                    anchor = int(pre_out["logits"][-1].argmax(dim=-1).item())
+                    req_lossless_logits: list[np.ndarray] = []
+                    req_lossless_drafts: list[list[int]] = []
+                    gen_count = 1
+                    while gen_count < max_new_tokens and len(req_lossless_logits) < 24:
+                        k_cur = min(draft_k, max_new_tokens - gen_count)
+                        if k_cur <= 0:
+                            break
+                        base_len = engine.snapshot_len()
+                        torch.cuda.synchronize()
+                        t_d0 = time.perf_counter()
+                        draft_ids, _dp, _t8i, _t8p = engine.draft_shallow_rollout(
+                            anchor, k_cur, draft_loops=draft_loops
+                        )
+                        torch.cuda.synchronize()
+                        draft_times_us.append((time.perf_counter() - t_d0) * 1e6)
+                        ver_out = engine.forward_full([anchor] + draft_ids, capture_routing=False)
+                        target_logits = ver_out["logits"]
+                        target_greedy = target_logits.argmax(dim=-1).tolist()
+                        acc_len = 0
+                        for j in range(k_cur):
+                            if int(target_greedy[j]) == int(draft_ids[j]):
+                                acc_len += 1
+                            else:
+                                break
+                        for slot_i in range(acc_len + 1):
+                            req_lossless_logits.append(target_logits[slot_i].detach().cpu().numpy().astype(np.float32))
+                            req_lossless_drafts.append(draft_ids[slot_i:] if slot_i < len(draft_ids) else [])
+                        engine.truncate(base_len + acc_len + 1)
+                        anchor = int(target_greedy[acc_len])
+                        gen_count += acc_len + 1
+                    if req_lossless_logits:
+                        chk = verify_mid_loop_shedding_losslessness(
+                            req_lossless_logits,
+                            req_lossless_drafts,
+                            temperatures=(0.0, 0.7),
+                            seed=seed + idx,
+                        )
+                        lossless_checks.append({"request_id": row["id"], **chk})
+            mean_acc = float(np.mean([s["accepted_len"] for s in all_verify_steps])) if all_verify_steps else 0.0
+            _report(
+                "collect_traces",
+                step=len(encoded_prompts),
+                total=len(encoded_prompts),
+                collected_requests=len(committed_traces),
+                verify_steps_collected=len(all_verify_steps),
+                mean_accepted_len=mean_acc,
+            )
+            resumed_ok = True
+
+    if not resumed_ok:
+      with torch.inference_mode():
         for idx, row in enumerate(encoded_prompts):
             engine.reset()
             prompt_ids = row["prompt_token_ids"]
