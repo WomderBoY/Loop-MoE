@@ -677,7 +677,10 @@ def install_coupled_gumbel_dspark(runner: Any) -> None:
             cu_np = input_batch.cu_num_logits_np
             q_lens = np.diff(cu_np[: bsz + 1])
             max_q = int(q_lens.max()) if bsz > 0 else 1
-            max_cols = max(max_q, int(getattr(self_rs, "max_num_spec_tokens", 7)) + 1)
+            max_cols = max(
+                max_q,
+                int(getattr(self_rs, "num_speculative_steps", getattr(self_rs, "max_num_spec_tokens", 7))) + 1,
+            )
 
             if bsz > 0 and np.all(q_lens == q_lens[0]):
                 q_u = int(q_lens[0])
@@ -712,8 +715,19 @@ def install_coupled_gumbel_dspark(runner: Any) -> None:
                 sampling_mask_tensors=None,
             )
 
-        orig_rs.__call__ = types.MethodType(_gumbel_exact_rejection_call, orig_rs)
-        runner.rejection_sampler = orig_rs
+        # IMPORTANT: Python resolves special dunder `__call__` on the CLASS, NOT instance __dict__!
+        # Wrapping `orig_rs` in a dedicated callable class guarantees invocation at `self.rejection_sampler(...)`.
+        class _GumbelExactRejectionSampler:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def __call__(self, logits: torch.Tensor, input_batch: Any, draft_logits: Any = None) -> Any:
+                return _gumbel_exact_rejection_call(self._inner, logits, input_batch, draft_logits)
+
+        runner.rejection_sampler = _GumbelExactRejectionSampler(orig_rs)
 
 
 # ---------------------------------------------------------------------------

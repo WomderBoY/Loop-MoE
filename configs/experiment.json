@@ -47,7 +47,7 @@
     "generation_threshold": 0.1
   },
   "phase2_p0b": {
-    "suite": "p0b2_batch_and_gumbel",
+    "suite": "p0b2_gumbel_exact_t06",
     "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
     "p0a_summary_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/p0a_summary.json",
     "pre_entry_brake_policy_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/pre_entry_brake_policy.json",
@@ -56,21 +56,15 @@
     "max_new_tokens": 128,
     "temperature": 0.0,
     "gumbel_temperature": 0.6,
-    "batch_sizes": [1, 2, 4, 8, 16],
-    "batch_repeats": 5,
-    "run_b1_prompts": false,
+    "batch_sizes": [1],
+    "batch_repeats": 1,
+    "run_b1_prompts": true,
     "probe_policy_mode": "bayes_tpot",
     "probe_cost_scale": 1.0,
-    "brake_threshold_override": 0.45,
-    "enable_brake_in_batch_aware": false,
     "modes": [
       "mid_loop_shedding_only_gumbel",
       "dspark_k7_gumbel",
-      "ar_gumbel",
-      "two_stage_batch_aware",
-      "dspark_k7",
-      "dspark_k4",
-      "ar_greedy"
+      "ar_gumbel"
     ]
   }
 }
