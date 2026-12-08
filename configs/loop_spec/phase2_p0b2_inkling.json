@@ -61,14 +61,15 @@
     "run_b1_prompts": false,
     "probe_policy_mode": "bayes_tpot",
     "probe_cost_scale": 1.0,
+    "brake_threshold_override": 0.45,
     "modes": [
-      "ar_greedy",
+      "two_stage_batch_aware",
+      "two_stage_full_gumbel",
+      "dspark_k7_gumbel",
+      "ar_gumbel",
       "dspark_k7",
       "dspark_k4",
-      "two_stage_batch_aware",
-      "ar_gumbel",
-      "dspark_k7_gumbel",
-      "two_stage_full_gumbel"
+      "ar_greedy"
     ]
   }
 }

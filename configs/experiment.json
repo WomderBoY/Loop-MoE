@@ -60,15 +60,16 @@
     "run_b1_prompts": true,
     "probe_policy_mode": "bayes_tpot",
     "probe_cost_scale": 1.0,
+    "brake_threshold_override": 0.45,
     "draft_prob_threshold": 0.25,
     "modes": [
-      "ar_greedy",
+      "mid_loop_shedding_only",
+      "two_stage_full",
+      "pre_entry_brake_only",
+      "draft_prob_trunc",
       "dspark_k7",
       "dspark_k4",
-      "draft_prob_trunc",
-      "pre_entry_brake_only",
-      "mid_loop_shedding_only",
-      "two_stage_full"
+      "ar_greedy"
     ]
   }
 }
