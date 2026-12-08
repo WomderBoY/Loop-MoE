@@ -6,6 +6,8 @@
 
 状态：研究设计与已有结果复核。本文记录的新增工作是已有轨迹的 CPU 离线分析，下面的 E1–E8（含原 E1–E5 与新增并列实验 E6–E8）尚未作为新一轮 GPU 实验执行。
 
+> **2026-12-08 进展更新**：第一阶段实验（E1、E2、E6、E7、E8 第二部分）已在 `pku_pro5000` 上完成跨三模型（Inkling / IFM Ouro / IFM Huginn）实测。前文第 1–14 节完整保留 2026-12-05 的实验设计原貌备查；**已推翻与已验证的结论复盘见 [§15](#15-第一阶段实测复盘已推翻假设与确立的核心支柱2026-12-08-更新)，删繁就简后的第二阶段行动计划见 [§16](#16-修订后的第二阶段行动计划做减法与聚焦主线)，第一阶段代码审计与工程注意事项见 [§17](#17-第一阶段代码实现审计与后续开发注意事项)**。
+
 ## 1. 下一轮实验要回答什么
 
 核心问题是：**在相同草稿质量下，利用 token 所处的 loop、已经积累的计算进度和逐层专家需求，能否比普通的“接受概率＋专家成本选树”更有效地安排计算？**
@@ -333,6 +335,11 @@ Inkling 保持原生三轮设置。IFM Ouro/Huginn 用于检查现象能否跨�
 - H2：`9bb3e67c-6be4-4776-8355-4b2a1dc582b0/h2.json`。
 - H4：`987c68fc-eea4-43fa-8ddb-06bd62dd636e/h4.json` 及同目录 `traces/`，采集代码提交 `09afccc8e09595dbdc1268544efe36bdf26856ee`。
 - H6：`242ad68f-50ea-4d4e-bfcf-4703be11d240/h6.json`。
+- Phase 1 E1（Inkling AR vs 官方 DSpark 墙钟与双相变）：`0a2f83b8-59f5-409a-9861-408ae393fbfe/`，采集代码提交 `8fd704d55e19104bffea36fc4739a379a594360c`。
+- Phase 1 Inkling E2/E6/E7 统一原生轨迹（96 请求，含 `h_loop1`）：`262f6e3d-3bb4-4097-9391-a09787ab3b0e/`（及 `traces/*.pt`），采集代码提交 `d8f6f345f8c22b4712ab42d8983c3255b454e483`。
+- Phase 1 Inkling E8 第二部分（144 步逐词精确探针）：`90c8e9c9-a4c0-4233-9c87-190416f1520a/`，采集代码提交 `4c44b9ead0d34c0631081049a6dae09973221000`。
+- Phase 1 IFM Ouro（$R=4$，72 请求）E2/E6/E7/E8：`fb35ead5-37b9-4a9e-b6b5-6068da663b7e/`（复用 `8189b201-a126-4615-8f89-f3e10774aca4/traces/`），代码提交 `2c4c2925ae04f98cc30b4a1dfcd8eae7f203bf04`。
+- Phase 1 IFM Huginn（$R=8$，72 请求）E2/E6/E7/E8：`0b803a54-fc3a-44f2-b817-e7a036660d50/`（复用 `4cb3945d-59d5-41ce-8bc6-7312521974aa/traces/`），代码提交 `d893fead11242b3f727cdb61f8c32a03e636bf27`。
 
 归档 JSON 保存了新分析的来源、定义和汇总统计；完整原始 token 路由仍在服务器轨迹中。该汇总不是新的 GPU benchmark，也没有包含 H3/H5 的完整系统结果。
 
@@ -345,3 +352,130 @@ Inkling 保持原生三轮设置。IFM Ouro/Huginn 用于检查现象能否跨�
 - [CCAMoE](https://www.alphaxiv.org/abs/2611.28550)：offloading 场景下利用驻留专家生成草稿并进行精确验证，需要与本研究的同次执行、跨 loop 专家共享区分。
 - [RIVET](https://www.alphaxiv.org/abs/2612.01990)：利用 router 和 verifier 信息构造稀疏 MoE 自投机草稿路径，是专家预算机制的相关对照。
 - [Inkling 官方模型卡](https://huggingface.co/thinkingmachines/Inkling-2-Mini)；固定 vLLM 版本的 [loop 实现](https://github.com/vllm-project/vllm/blob/7cc0ac0135df0ec20c72bbc1819e8c8e8bcb9480/vllm/models/inkling2/nvidia/loop.py)与 [DSpark 实现](https://github.com/vllm-project/vllm/blob/7cc0ac0135df0ec20c72bbc1819e8c8e8bcb9480/vllm/models/inkling2/nvidia/dspark.py)。
+
+---
+
+## 15. 第一阶段实测复盘：已推翻假设与确立的核心支柱（2026-12-08 更新）
+
+基于 `pku_pro5000`（RTX PRO 5000 72GB SM120）在 **Inkling-2-Mini**（96 条轨迹，3,954 验证步）、**IFM Ouro**（$R=4$，72 条轨迹，5,427 验证步）与 **IFM Huginn**（$R=8$，72 条轨迹，5,946 验证步）上的第一阶段全量实测（请求级 1,500 次 bootstrap 95% CI），我们对前文候选假设进行了严格甄别。
+
+### 15.1 已明确推翻（证伪）的四项结论
+
+1. **推翻“主力模型 Inkling 应采用 WaveFront（斜向波前）自投机”以及“拆分出口层混合波前（Paradigm H）有效”（E2 / E6）**
+   - **架构相界决定胜负**：在无头尾层的纯循环 **Ouro（$R=4$, 0P+0C）** 和深循环 **Huginn（$R=8$, 8P+8C）** 上，WaveFront 凭借单次算子摊薄多轮访问，在 `k=7` 下分别减少 **40.4%** 与 **28.9%** 的每提交词专家加载量，纯 GPU 建模验证时延分别降至 Lockstep 的 **`0.651×`** 与 **`0.799×`**。但在主力模型 **Inkling（$R=3$，含 6P+6C 共 12 层非循环层，且 Coda 后 4 层单专家重 `1.82×`）** 上，`k=7` 纯 GPU 验证仅微省 `3.8%`（`0.962×`），一旦计入草稿开销与拒绝冲刷，**WaveFront 反比横向齐步（Lockstep）慢 38%（`1.380×`）**。因此 **Inkling 主线绝不应强行采用 WaveFront**。
+   - **拆分出口层混合波前（Paradigm H）被证伪**：将 `layer 17` 等末层单独拆为同相位微批执行后，三模型建模总耗时全部劣化（`+1.8%` 至 `+8.4%`），拆批新增的非 MoE 算子开销超过了专家去重收益。
+   - **修正“跨轮发散仅存在于末层”的片面认识**：E2 表明“末层单峰发散”仅是浅循环 Inkling（$R=3$，`L17` 占净额外发散 `69.2%`）的特征；Ouro（$R=4$）呈首尾 U 型发散（`L0: +0.98`，`L27: +1.87`），而深循环 Huginn（$R=8$）表现为**全部 12 个 Core 层普遍强分化**（均值 `+1.542` 专家，达 $k=2$ 的 `77.1%`）。
+
+2. **推翻“错误草稿因语义冲突在单节点上乱选冷门专家（错词单点更发散）”假说（E7）**
+   - 严格控制草稿槽位深度（`slot 1, 2, 3, 4+`）后，三个模型上被拒草稿的单节点边际新增专家数 $\Delta |S|$ 与同槽位正确草稿几乎持平甚至略低（Inkling `-0.06` 至 `-0.19`；Ouro/Huginn `-0.02` 至 `-0.12`，且浅层自草稿错词因偏向高频安全词而呈现更低路由熵）。
+   - **真实浪费机理**：验证期高达 **59.1%（Inkling，Text 域达 72.8%）/ 85.8%（Ouro）/ 88.5%（Huginn）** 的额外专家搬运浪费（占全验证总专家数的 **42.5% / 56.7% / 59.7%**），根源在于**因果前缀连坐雪崩**——靠前槽位一旦猜错，其后整串后缀槽位在深层 Loop 与 Coda 的专家加载全部作废。
+
+3. **推翻“带 Coda 的模型可直接对浅层 Loop 1 套用原装 `lm_head`（裸读出冲突）判别正误”（E7）**
+   - 无 Coda 的 Ouro 到 Loop 3 时裸读出 AUROC 自然升至 `0.804`；但带 6–8 层 Coda 的 Inkling 与 Huginn 在 Loop 1 / Loop 2 的裸读出 AUROC 仅为 **`0.582–0.597`** 与 **`0.471–0.485`**（接近随机猜测），证明跨越厚重 Coda 必须依赖浅层隐藏态投影探针或路由/先验特征融合，不能直接裸调 `lm_head`。
+
+4. **推翻“官方 DSpark 拉满 `k=7` 最快”与“随 Batch 增大加速比单调衰减”两个直觉（E1）**
+   - **短草稿反超**：在 Inkling `B=1`（CUDA Graphs `FULL_AND_PIECEWISE` 全开，96 条贪心输出 `1.000` 逐词精确匹配）下，AR 为 `8.868 ms/tok`，官方默认 `k=7` 为 `5.361 ms/tok`（`1.654×`，其中 Text 仅 `1.282×`，**高达 `40.5%` 的全量步与 `53.3%` 的 Text 步处于 `<1.0×` 负加速**）；而 **`k=4` 以 `5.344 ms/tok`（`1.659×`，Text 提升至 `1.345×`，负加速步降至 `29.8%`）反超 `k=7`**，并在 `B=2, 4, 16` 上全面领先 `k=7`。
+   - **Batch `1→16` U 型双相变**：`k=7` 端到端加速比从 `B=1`（`1.860×`）跌至 `B=4` 谷底（`1.136×`，总专家并集冲至 `65.0/128`，是主干 `23.0` 的 `2.83×`），随后在 `B=8`（`1.223×`）与 `B=16`（`1.245×`，`k=4` 达 `1.279×`）**触底反弹**——因主干自身激活专家升至 `31.1→46.6`，驱动草稿词**免费搭便车命中率从 `32.0%` 飙升至 `75.1%`**（单草稿边际新增专家从 `3.12` 骤降至 `0.42`）。
+
+### 15.2 已确立的三项核心支柱与意外硬件杠杆
+
+1. **第一主支柱：Loop 1 后无损中途止损（Mid-Loop Lossless Shedding）展现极高性价比（E7）**
+   - 仅跑完 **Loop 1**（保留剩余 **62.5% [Inkling] / 75.0% [Ouro] / 82.1% [Huginn]** 的网络深度），严格跨请求留出训练的轻量融合分类器（尚未动用 `h_loop1` 隐藏向量投影，仅融合草稿概率、槽位、浅层读出与 Loop 1 路由统计）即达到 **AUROC `0.856`（Inkling）/ `0.926`（Huginn）/ `0.946`（Ouro）**：
+     - **Huginn**：`0.85%` 前缀误伤下砍掉 **51.0% 深层浪费**（占深层总专家 `30.2%`）；
+     - **Ouro**：`0.54%` 误伤下砍掉 **49.7% 深层浪费**（占深层总专家 `27.8%`）；
+     - **Inkling**：`2.07%` 误伤下砍掉 **34.8% 深层浪费**（`4.86%` 误伤下砍掉 **49.1%**），在低误伤区相对仅看草稿置信度实现 **2–3× 节省提升**；且贪心与位置固定 Gumbel-Max（`T=0.7`）下全部通过 **100% 精确无损校验**。
+2. **两项意外硬件杠杆放大节流收益（E1 微基准与步遥测）**
+   - **Inkling 重 Coda 杠杆**：直接测量加载张量字节与 SM120 核斜率发现，Inkling 前 20 层（`L0–L19`）单专家为 `4.48 MB`（`4.54–4.62 µs/expert`），而 **Coda 后 4 层（`L20–L23`）单专家高达 `8.21 MB`（`8.29 µs/expert`，贵 `1.82×`）**——这意味着在 Loop 1 后砍掉废草稿，在 Coda 末端享受近双倍带宽红利！
+   - **DSpark 固定块启动税杠杆**：vLLM 中 Inkling 官方 DSpark 为 `block_size=8` 并行 MTP 草稿器，无论调度 `k=1, 2, 4, 7`，**每次调用 `speculator.propose()` 固定耗时 `2.73–2.74 ms`**（`k=4` 赢 `k=7` 纯靠主干验证从 `13.55 ms` 降至 `11.97 ms`，但牺牲了 Math 上连中长串的上限 `1.99× vs 2.10×`）。因此：**在约 `31.5%` 的高风险 `acc=0` 步若能入场前直接跳过 DSpark 退回单步 AR（`8.87 ms`），单步可立省 `~8.7 ms`；而在调用 DSpark 的步放开 `k=7` 并在 Loop 1 后动态砍尾，即可同时吃满 Math/Code 高上限与 Text 防负加速！**
+3. **深循环阶段宽度对齐规律（E6）**
+   - 在 Huginn（$R=8$）的 WaveFront 中，`k=8` 令每轮并发入队宽度 `stage_width = ceil((1+k)/R)` 从 `1` 跃升至 `2`，同时摊薄草稿与 8 层 Prelude/Coda，使 `k=8` 建模总耗时反超 `k=7`。
+
+---
+
+## 16. 修订后的第二阶段行动计划：做减法与聚焦主线
+
+基于 Phase 1 的实测数据与毫秒级成本核算，**不再原样执行原 §12 第二阶段中的全部条目**，而是果断砍除低收益分支，将工程与实验火力集中到最具 ICML 辨识度且能产出真机端到端加速的核心机制上。
+
+### 16.1 明确砍除与降级的原计划分支（及算账依据）
+
+1. **直接砍掉 `E4`（跨步等待/推迟进入波前的排程器）**
+   - **依据**：主力模型 Inkling 上 Lockstep 完胜 WaveFront 38%，无需运行波前；而在深循环 Ouro/Huginn 上，非 MoE 固定开销高达 `122 µs/visit`（远大于单专家 `19 µs`），E6 中 Paradigm H 的失败已证明拆批或引入等待气泡的固定损耗大于去重零星专家的收益。
+2. **直接砍掉 `E5`（已有草稿后的近似受限专家初筛＋幸存词精确重算）**
+   - **依据**：`E7` 直接在**精确跑完 Prelude + Loop 1** 后无损剪除废后缀，幸存候选**零重算**平滑进入 Loop 2；相比之下，`E5` 先近似跑一遍浅层再对幸存词重算一遍精确浅层，白付双倍浅层非 MoE 开销，在系统效率上被 `E7` 严格支配（Strictly Dominated）。
+3. **将 `E3 + E8`（同位置按边际专家成本 $\Delta |S|$ 改选候选词）降级为“半天纯离线完美 Oracle 门槛快检”**
+   - **冷静算账**：虽然 E8 Part 2 测得 Inkling 同位置 Top-8 候选在 Core / Coda 的 $\Delta |S|$ 极差达 `1.73 / 2.44` 专家（步内方差占总方差 `34.9% / 50.4%`），但换算为**链式草稿的真实墙钟时间**：敢于换词的近并列 Top-2 步仅占 `17/144 ≈ 11.8%`，单次换词在 Core（36 访 × `0.48` 专家 × `4.6 µs` ≈ `0.08 ms`）与 Coda（6 访 × `1.38` 专家 × `~7 µs` ≈ `0.06 ms`）合计仅省 `~0.14 ms`，**全序列均摊仅 `~0.017 ms/step`**！即便强行替换为 Top-8 最省候选也仅省 `~0.16 ms/step`，一旦损失 `0.03` 个接受词或付出 `>0.2 ms` 预测调度开销（回想 H6 原型耗时 `0.90 ms`），净收益即转为负数。
+   - **处置原则**：仅用现有轨迹跑一次**零延迟完美专家 Oracle 上界核算**。若在链式/小树下净墙钟收益 `< 3%`，仅将 E8 方差保留为观察性结论，**绝不在主推理系统塞入在线路由预测与搜树累赘**；仅当多分支树验证下 Oracle 净收益 `> 5%–8%` 时，才接入零延迟词表/邻词查表选枝。
+
+### 16.2 收敛后的“一主、一检、一扩展”执行路线
+
+1. **P0 主线攻坚（Inkling + vLLM CUDA-Graph 真机端到端加速）**：
+   - **训练微秒级 Loop-1 Coda-Bypass 拒绝预测探针**：直接复用已落盘的 96 条 Inkling 轨迹中的 `h_loop1`（`fp16`），在合法前缀上下文槽位上训练单层线性/轻量 MLP 探针（拼接父子 `h_loop1`、DSpark 草稿概率、槽位与 Loop 1 路由特征，单步执行 `< 0.03 ms`），跨越 6 层 Coda 语义鸿沟，将留出集 AUROC 从 `0.856` 推向 `0.90+`。
+   - **落地“入场前自适应刹车（Pre-Entry Brake）＋ Loop 1 后物理槽位裁剪（Mid-Loop Shedding）”两级无损节流**：
+     - **第一级（入场前零开销油门/刹车）**：利用刚完成验证的主干末轮输出熵/Top-1 置信度与当前并发 Batch $B$，在高不确定度步直接跳过 `2.74 ms` 的 DSpark 退回 `8.87 ms` 单步 AR，或在 `B=2..4` 饱和敏感区自适应截断准入长度 $k_t$；
+     - **第二级（Loop 1 后中途无损砍尾）**：对放行进入验证的 `k=7` 草稿块，跑完 Prelude + Loop 1 后由探针当场截断高风险后缀槽位，仅让幸存前缀进入 Loop 2、Loop 3 与 `1.82×` 重 Coda。
+   - **真机验收**：在 `pku_pro5000` 上开启两段式分桶 CUDA Graph，实测 Math / Code / Text 与 `B=1..16` 的真实端到端 `decode ms/tok`，目标在全领域同时击败原生 AR、官方 DSpark `k=7` 与静态最优 `k=4`。
+2. **P1 半天离线快检（E3/E8 完美 Oracle 净墙钟上界）**：
+   - 基于已存轨迹核算零开销专家选枝的真实微秒级上限，定夺是否彻底关闭同位置选枝分支。
+3. **P2 深循环跨架构闭环（IFM Ouro $R=4$ / Huginn $R=8$）**：
+   - 在 Ouro 与 Huginn 上评测 **WaveFront（遵守 `stage_width` 阶段对齐）＋ Loop-1 Mid-Loop Shedding** 的联合带宽与时延节省（并可选评估 `E8 Part 1` 在浅层拟草稿阶段直接复用主干在途专家以补齐 IFM 无官方快草稿器的短板），形成“浅循环重 Coda 用 Lockstep 两级节流、深循环用 WaveFront 联合节流”的完整跨架构体系。
+
+---
+
+## 17. 第一阶段代码实现审计与后续开发注意事项
+
+对实验分支上的 Phase 1 实现代码（`loop_spec/phase1/{inkling_common,inkling_e1,inkling_trace,inkling_e8,ifm_phase1,stats,prompts}.py`）进行逐行审计后，发现以下 **8 项方法学细节、潜在偏差与工程雷区**。后续编写 Phase 2 代码与撰写论文时必须严格遵守：
+
+### 17.1 【高危数学红线】随机采样（`T > 0`）下中途砍枝必须绑定“位置固定 Gumbel-Max”，严禁直接混用 vLLM 默认残差拒绝采样
+
+- **代码现状**：`stats.py` 中的 `verify_mid_loop_shedding_losslessness`（第 1870–1941 行）采用**位置固定 Gumbel-Max 耦合**（固定随机种子在输出位置 $t$ 生成独立于草稿长度的 Gumbel 噪声 $\mathbf{g}_t$，目标词确定性为 $y_t^* = \arg\max_v (\ell_t^{(R)}(v)/T + g_t(v))$）证明了任意中途砍枝 100% 无损；但 `inkling_e1.py`（第 66 行）测 `T=0.6` 时开启的 vLLM 原生 `draft_sample_method="probabilistic"` 使用的是**标准残差拒绝采样**（以 $\min(1, p(x)/q(x))$ 接受，拒绝时从残差分布 $(p - q)_+ / Z$ 重采样）。
+- **致命隐患与铁律**：在标准残差拒绝采样下，一旦中途砍枝决策依赖了候选词 $x$ 跑完 Loop 1 后的内部特征 `h_loop1`（该特征与目标最终概率 $p(x)$ 强相关！），被砍位置若直接退回目标分布 $p(\cdot)$ 采样，或未被砍位置继续按原 $(p-q)_+$ 残差重采样，**都会改变最终输出 token 的边缘概率分布，破坏数学无损性**！
+- **Phase 2 强制规范**：
+  1. 贪心解码（`T = 0`）下，任意中途砍枝天然 100% 无损；
+  2. 随机采样（`T > 0`）下启用 Loop-1 数据相关砍枝时，**验证采样器必须实现位置固定 Gumbel-Max 验证**（草稿端与主干验证端按位置种子共享 Gumbel 噪声，或将 DSpark 视为确定性/独立提案并用位置固定 Gumbel-Max 判定目标词），**严禁直接套用未修正的 $(p-q)_+$ 残差重采样**！（注：仅依赖上一已提交位置特征、在未观测候选词前决定 `k=0` 跳过草稿的“入场前刹车”不在此限，天然保持无损。）
+
+### 17.2 【E6 仿真口径偏差】`committed_traces` 锚点硬编码与草稿块计费不对称
+
+- **问题定位**：
+  1. `inkling_trace.py`（第 381–386 行）与 `ifm_phase1.py`（第 837–840 行）构造 `committed_traces` 时，只保存了原 `k=7` 运行中已提交的真实序列路由，并将每次验证步的锚点位置硬编码为 `accept_flags[pos] = False`、接受槽位记为 `True`。当 `stats.py`（第 868–1048 行）拿这份静态 `accept_flags` 外推模拟 `draft_k = 8, 16` 或不同步长的 `draft_k = 4` / WaveFront 时，**任何遇到原 `k=7` 锚点边界的位置都会被强制判定为拒绝（导致连续接受长度永远无法超过 7）**，且被拒槽位读取的是后续真实提交词的路由而非当时被拒草稿词的路由。
+  2. `_simulate_paradigm_b_wavefront`（第 1013–1014 行）在每次波前新纳入 1–3 个草稿词时，都全额计入了一次 `draft_overhead_us_per_step`（在 Inkling 上即 DSpark 一次生成 7 个词的整块耗时 `2.74 ms`），放大了含草稿口径下 Inkling WaveFront 的劣势。
+- **使用与论文表述规范**：`E6` 结论以**同预算 `k <= 7` 及纯 GPU 验证带宽/核耗时（`draft=0`）**为基准（Inkling 因 6P+6C 纯验证仅差 3.8% 这一核心结论不受影响）；论文中不得将外推 `k=16` 的模拟接受率当作真实长草稿接受率，若需比较 `WaveFront + DSpark` 需按波前摊销草稿块频率计费。
+
+### 17.3 【硬件代价模型偏差】`inkling_common.py` 非 MoE 微基准漏项与 L2 缓存未刷新（建模 `2.82 ms` vs 真机 `8.87 ms` 根源）
+
+- **问题定位**：
+  1. `inkling_common.py:benchmark_inkling_hw_cost_model`（第 302–326 行）测量 `_non_moe_fn` 时，仅执行了 `attn_norm + qkv_proj + o_proj + mlp_norm` 并硬加 `12.0 µs` 常数，**未执行真实的 Paged FlashInfer Attention KV 读取、RoPE、`sconv` 短卷积核、`AttnRes` 跨层权重聚合以及高达 ~15 万词表的 `lm_head` 投影**。
+  2. 第 262 行调用 `time_graphs(..., cold=False)` 对单层连续重放测时：当激活专家数为 `8–16` 时，权重仅 `36–72 MB`，大部分驻留在 RTX PRO 5000（SM120）的片上 L2 缓存中，而真实 48 次访问全模型（`19.5 GB`）推理时跨层 L2 会被完全冲刷（Cold HBM 访问）。这两点共同导致 E6 建模的 Inkling AR 纯验证耗时仅 `2.82 ms/tok`，与 E1 真机 CUDA-Graph AR `8.868 ms/tok` 相差 `3.1×`。
+- **Phase 2 强制规范**：**所有端到端加速比声明必须来自完整推理引擎的真实墙钟测时，严禁用 `HardwareCostModel` 分层累加时间替代端到端测速**；如需单独标定算子斜率，必须开启 `cold=True`（256 MiB L2 flush）并包含真实 KV cache 上下文长度。
+
+### 17.4 【Inkling 引擎状态事务】在 vLLM 中实现 Loop-1 物理砍枝的四项硬约束
+
+Inkling 不同于仅含标准 KV Cache 的普通 Transformer，其 `Inkling2LoopModel` 同时维护**逐轮 Paged KV**、**逐轮 `sconv` 短卷积滚动状态**、**4 流 `AttnRes` 消息栈（`stack` / `bank`）**以及 **DSpark 的 `f_rnn` 与多深度目标特征缓冲**（`inkling_e8.py` 中全前缀重算与增量解码锚点路由重合率为 `94.6%` 而非 `100%`，正是 NVFP4/MXFP8 在不同序列形状与 `sconv` 路径下的低比特浮点归约差异所致）。在 Phase 2 接入物理槽位裁剪时必须保证：
+
+1. **两段式分桶 CUDA Graph 架构**：不能在单张静态 `FULL` CUDA Graph 中途改变 batch 行数；应拆分为 `Stage A（Prelude + Loop 1，输入桶 1+k）` $\to$ 轻量探针计算保留前缀长度 `keep_k` $\to$ `Stage B（Loop 2 + Loop 3 + Coda，映射至紧凑分桶 1+keep_k ∈ {1, 2, 4, 8}）`。尽量在 GPU 张量侧完成掩码/分桶选择，将分段同步控制在单次微秒级以内。
+2. **中间张量与 Attention Plan 同步切片**：进入 `Stage B` 前，必须对 `inputs`、`positions`、`stack`、`bank`、`next_query`、`next_norm` 按保留行索引同步紧凑切片，并匹配对应分桶大小的 FlashInfer / Attention 元数据（`query_start_loc` / `seq_lens`）。
+3. **被砍尾部强制拒绝与状态回滚**：`Stage B` 完成后散射回 `[1+k, H]` 交还 `runner.sample()` 时，**必须在采样验证逻辑中将第 `keep_k + 1` 个草稿槽位显式强制标记为拒绝**（绝不能让未跑深层的零填充/旧缓冲区哑特征碰巧匹配草稿 token ID！），从而触发 vLLM 原生拒绝回滚机制，自动撤销被砍槽位在 Prelude 与 Loop 1 写入的临时 KV 与 `sconv` 状态。
+4. **DSpark 状态零污染**：确保下一步 `speculator.propose()` 仅读取最终确认提交的前缀 `[0 .. acc_len]`（其中 `acc_len <= keep_k`）对应的多深度特征与 `f_rnn` 状态，绝不混入被砍槽位的残余特征。
+
+### 17.5 【E1 墙钟测速细节】避免 `max_tokens=1` 双跑减法带来的编译毛刺与缓存预热
+
+- **问题定位**：`inkling_e1.py`（第 173–189、227–240 行）先对同一输入跑 `max_tokens=1` 测 `prefill_ms`，再紧接着跑 `max_tokens=128` 测 `total_ms` 并相减。在 `AR B=8, 16` 时 `max_tokens=1` 触发了约 `2.5s` 的一次性编译/图捕获毛刺导致 `total - prefill` 失真；且开启 DSpark 时 `max_tokens=1` 额外包含了一次草稿器启停并对紧随其后的正式生成预热了二级缓存。此外，Part C（第 335 行）逐步遥测包含 `torch.cuda.synchronize()`（原代码已正确将其与 Part A/B 净测速分离）。
+- **Phase 2 强制规范**：正式测速前必须显式预热所有目标 `(batch_size, token_bucket)` 组合；在同一趟无 Hook 正式生成中，直接通过**首 token 产成时刻的单个 CUDA Event（TTFT）与末 token 完成 Event** 切分 Prefill 与纯 Decode TPOT，不再使用双跑相减法。
+
+### 17.6 【E7 探针训练】剔除已污染后代样本（`j > acc_len + 1`）并严防 `h_loop1` 父子行号错位
+
+- **训练样本去污**：`stats.py`（第 1701–1703 行）在拟合逻辑回归时，将 `j > acc_len + 1` 的后代槽位一并作为负样本训练单节点分类器。但当上游槽位 `acc_len + 1` 已经猜错时，后续槽位 `j > acc_len + 1` 的输入前缀本身就是错误的（被污染上下文）。Phase 2 训练 Loop-1 探针时，**应仅在前缀合法的槽位 `1 <= j <= min(k, acc_len + 1)` 上训练单步条件通过概率 $\hat{p}_j$，推理时按因果链连乘计算前缀存活率 $\hat{P}_j = \prod_{s=1}^j \hat{p}_s$**。
+- **`h_loop1` 张量行号与命名对齐**：`inkling_trace.py`（第 194–212、358–362 行）中，内部字典键 `"loop_0"` 实际对应 **Loop 1 结束（`i == 17, pass_idx == 0`）并经 `output_query` RMSNorm 后的隐藏状态**，在落盘 `.pt` 中命名为 `h_loop1`（形状 `[1+k, 2304]`，`fp16`）。其中**第 `j-1` 行（`h_loop1[j-1]`）是预测第 `j` 个草稿词（`draft_tokens[j-1]`）的父位置状态**，而**第 `j` 行（`h_loop1[j]`）是该草稿词自身进入模型跑完 Loop 1 后的状态**。两者在 Loop 1 结束时均已因果就绪，可成对拼接输入探针，但严禁将父子索引错位！
+
+### 17.7 【IFM 辅助引擎细节】浅层草稿临时 KV 隔离与 `n_tok > 64` 同步回退
+
+- `ifm_phase1.py:draft_shallow_rollout`（第 358–376 行）在 `draft_loops < R` 时，第 2 个及后续草稿词是在跳过深层 Loop 的近似上下文上递推的，`temp_caches` 用完即弃是正确的；Phase 2 若在 IFM 上测试 `E8 Part 1` 拟草稿专家复用，同样**绝不能将浅层自草稿阶段的临时 KV 直接晋升为正式验证 KV**。
+- `FastIFMIncrementalEngine._run_layer_visit`（第 185–198 行）在 `n_tok > 64` 时会回退到包含 `bincount(...).tolist()`（触发 CPU-GPU 同步）的分组路径；Phase 2 在 IFM 上做任何涉及 `n_tok > 64` 的计时前，必须统一走无同步融合 Triton 路由核。
+
+### 17.8 【Git 分支整理】开启 Phase 2 代码开发前先合拢分散的 Phase 1 补丁
+
+- 当前 `main` 分支仅保存研究设计文档，尚未合入 `loop_spec/` 代码；而 Phase 1 的最新修复分散在四个实验分支提交上：
+  - `2c4c292`（`orx/phase-1-e2-e6-e7-e8-ifm-ouro-r-4-traces-paradigm`）：含 `loop_spec/phase1/` 主体与 IFM `torch.no_grad()` 微基准修复；
+  - `d893fea`（`orx/phase-1-e2-e6-e7-e8-ifm-huginn-r-8-traces-sheddi`）：修复 `ifm_phase1.py` resume 分支的方法名 `engine.draft_shallow_rollout`；
+  - `4c44b9e`（`orx/phase-1-e8-part2-inkling-candidate-delta-s-varia`）：独有 `loop_spec/phase1/inkling_e8.py` 逐词精确探针与 vLLM V1 清理步缓冲区保护；
+  - `8fd704d`（`orx/phase-1-e1-inkling-ar-vs-official-dspark-baselin`）：含 `inkling_e1.py` 已完成 worker 复用逻辑。
+- **Phase 2 起步规范**：拉取新开发分支时，须先将上述四个提交的干净代码合拢（并清除 `configs/experiment.json` 与 `phase1_*.json` 中临时写入的 `resume_*_from_dir` 硬编码路径），通过本地单元测试后再启动 Phase 2 开发。

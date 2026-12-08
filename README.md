@@ -6,7 +6,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [自投机观察与实验设计](docs/moe-loop-spec-observations-and-experiments-2026-12-05.md) | Looped MoE 自投机解码核心矛盾、观察实验方案与方法演化路线 |
+| [自投机观察与实验设计](docs/moe-loop-spec-observations-and-experiments-2026-12-05.md) | Looped MoE 自投机解码实验设计、Phase 1 实测复盘、代码审计与 Phase 2 聚焦路线 |
 | [研究笔记](docs/research-note.md) | 当前判断、相关工作和下一轮实验 |
 | [扩样结果与生成质量](docs/expanded-results-2026-11-20.md) | 新旧对比、全部预算结果、消融和检查点质量 |
 | [驻留方法设计](docs/loop-aware-expert-residency.md) · [开发集回放](docs/residency-pilot-2026-11-18.md) | 方法定义和旧试跑证据 |
