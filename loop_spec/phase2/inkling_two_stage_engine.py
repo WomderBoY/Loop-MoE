@@ -1820,6 +1820,8 @@ def summarize_p0b_results(
             d_ar = (
                 sum(float(ar_by_req[r["request_id"]]["decode_ms"]) for r in ds if r["request_id"] in ar_by_req)
                 / max(1.0, sum(float(ar_by_req[r["request_id"]]["decode_tokens"]) for r in ds if r["request_id"] in ar_by_req))
+                if any(r["request_id"] in ar_by_req for r in ds)
+                else d_tpot
             )
             d_k7 = (
                 sum(float(k7_by_req[r["request_id"]]["decode_ms"]) for r in ds if r["request_id"] in k7_by_req)
@@ -1966,7 +1968,7 @@ def run_phase2_p0b(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict
 
     # Step 4: Summarize & emit headline signals
     _report("analyze", step=0, total=1)
-    ar_mode = next(m for m in modes if m.startswith("ar"))
+    ar_mode = next((m for m in modes if m.startswith("ar")), "dspark_k7")
     summary = summarize_p0b_results(mode_payloads, ar_mode=ar_mode, seed=seed)
     summary["zero_overhead_probe_meta"] = probe_meta
     summary["suite"] = str(p0b.get("suite", "p0b1"))

@@ -47,7 +47,7 @@
     "generation_threshold": 0.1
   },
   "phase2_p0b": {
-    "suite": "p0b1_b1_ablations",
+    "suite": "p0b3_shedding_pareto_sweep",
     "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
     "p0a_summary_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/p0a_summary.json",
     "pre_entry_brake_policy_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/pre_entry_brake_policy.json",
@@ -60,16 +60,14 @@
     "run_b1_prompts": true,
     "probe_policy_mode": "bayes_tpot",
     "probe_cost_scale": 1.0,
-    "brake_threshold_override": 0.45,
-    "draft_prob_threshold": 0.25,
     "modes": [
-      "draft_prob_trunc",
-      "mid_loop_shedding_only",
-      "two_stage_full",
-      "pre_entry_brake_only",
-      "dspark_k7",
-      "dspark_k4",
-      "ar_greedy"
+      "mid_loop_shedding_cs125",
+      "mid_loop_shedding_cs160",
+      "mid_loop_shedding_cs075",
+      "mid_loop_shedding_tau005",
+      "mid_loop_shedding_tau012",
+      "mid_loop_shedding_tau025",
+      "dspark_k7"
     ]
   }
 }
