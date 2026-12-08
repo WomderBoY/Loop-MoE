@@ -1820,6 +1820,8 @@ def summarize_p0b_results(
             d_ar = (
                 sum(float(ar_by_req[r["request_id"]]["decode_ms"]) for r in ds if r["request_id"] in ar_by_req)
                 / max(1.0, sum(float(ar_by_req[r["request_id"]]["decode_tokens"]) for r in ds if r["request_id"] in ar_by_req))
+                if any(r["request_id"] in ar_by_req for r in ds)
+                else d_tpot
             )
             d_k7 = (
                 sum(float(k7_by_req[r["request_id"]]["decode_ms"]) for r in ds if r["request_id"] in k7_by_req)
@@ -1833,15 +1835,27 @@ def summarize_p0b_results(
                 "gain_vs_k7_pct": float(100.0 * (1.0 - d_tpot / d_k7)) if d_k7 else None,
             }
 
+        my_tpot_by_req = {r["request_id"]: float(r["decode_ms_per_tok"]) for r in sub}
+        k7_tpot_by_req = {
+            r["request_id"]: float(k7_by_req[r["request_id"]]["decode_ms_per_tok"])
+            for r in sub
+            if r["request_id"] in k7_by_req
+        }
+        k4_tpot_by_req = {
+            r["request_id"]: float(k4_by_req[r["request_id"]]["decode_ms_per_tok"])
+            for r in sub
+            if r["request_id"] in k4_by_req
+        }
+
         return {
             "n_requests": len(sub),
             "decode_ms_per_tok": float(agg_tpot),
             "decode_ms_per_tok_ci": bootstrap_mean_ci(tpots, seed=seed),
             "speedup_vs_ar": float(ar_agg / max(1e-9, agg_tpot)),
             "gain_vs_k7_pct": float(100.0 * (1.0 - agg_tpot / k7_agg)) if k7_agg else None,
-            "diff_vs_k7_ms_ci": paired_bootstrap_diff(tpots, k7_tpots, seed=seed) if len(k7_tpots) == len(tpots) else None,
+            "diff_vs_k7_ms_ci": paired_bootstrap_diff(my_tpot_by_req, k7_tpot_by_req, seed=seed) if len(k7_tpot_by_req) == len(sub) else None,
             "gain_vs_k4_pct": float(100.0 * (1.0 - agg_tpot / k4_agg)) if k4_agg else None,
-            "diff_vs_k4_ms_ci": paired_bootstrap_diff(tpots, k4_tpots, seed=seed) if len(k4_tpots) == len(tpots) else None,
+            "diff_vs_k4_ms_ci": paired_bootstrap_diff(my_tpot_by_req, k4_tpot_by_req, seed=seed) if len(k4_tpot_by_req) == len(sub) else None,
             "exact_req_match_rate": float(exact_reqs / max(1, len(sub))),
             "exact_tok_match_rate": float(exact_toks / max(1, total_toks)),
             "exact_req_match_vs_k7_rate": float(exact_k7_reqs / max(1, len(k7_tpots))) if k7_tpots else None,
@@ -1966,7 +1980,7 @@ def run_phase2_p0b(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict
 
     # Step 4: Summarize & emit headline signals
     _report("analyze", step=0, total=1)
-    ar_mode = next(m for m in modes if m.startswith("ar"))
+    ar_mode = next((m for m in modes if m.startswith("ar")), "dspark_k7")
     summary = summarize_p0b_results(mode_payloads, ar_mode=ar_mode, seed=seed)
     summary["zero_overhead_probe_meta"] = probe_meta
     summary["suite"] = str(p0b.get("suite", "p0b1"))
@@ -1991,10 +2005,14 @@ def run_phase2_p0b(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict
     else:
         best_ours = modes[-1]
     ours_ev = m_sum[best_ours]["eval_split"] or m_sum[best_ours]["all_requests"]
+    spec_ev_list = [
+        (m, (v["eval_split"] or v["all_requests"]))
+        for m, v in m_sum.items()
+        if not m.startswith("ar") and (v["eval_split"] or v["all_requests"])
+    ]
     all_exact = 1 if all(
-        (v["eval_split"] or v["all_requests"]).get("exact_req_match_rate", 1.0) >= 0.9999
-        for v in m_sum.values()
-        if (v["eval_split"] or v["all_requests"])
+        (ev.get("exact_req_match_vs_k7_rate") if ev.get("exact_req_match_vs_k7_rate") is not None else ev.get("exact_req_match_rate", 1.0)) >= 0.9999
+        for _, ev in spec_ev_list
     ) else 0
 
     b4_gain_pct = 0.0
