@@ -2738,5 +2738,6 @@ def run_phase3_ifm_cudagraph(
     shared_out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(summary_path, shared_out / f"phase3_step2_2_{model_kind}_summary.json")
 
+    print("[phase3-step2.2] FULL_SUMMARY=" + json.dumps(summary, ensure_ascii=False), flush=True)
     _report("summarize", step=1, total=1, **headline)
     return summary
