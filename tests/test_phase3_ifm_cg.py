@@ -492,6 +492,29 @@ class Phase3IFMCudaGraphTests(unittest.TestCase):
         rn_ref = pytorch_rms_norm_lastdim(x, w, eps=1e-6)
         self.assertLess(float((rn - rn_ref).abs().max().item()), 1e-6)
 
+    def test_huginn_position_dependent_recurrent_state_table_exact_parity(self):
+        """Verify Huginn `huginn_state_init='normal'` position-hashed init is bit-exact via static table."""
+        model = _FakeIFMModel("ifm_huginn", dim=16, inter_dim=24, vocab_size=32, num_experts=25, seed=29).eval()
+        model.huginn_state_init = "normal"
+
+        def _pos_hashed_init(input_embeds: torch.Tensor, cache_len: int = 0) -> torch.Tensor:
+            b, s, d = input_embeds.shape
+            dims = torch.arange(d, device=input_embeds.device, dtype=torch.float32).view(1, 1, d)
+            pos = torch.arange(cache_len, cache_len + s, device=input_embeds.device, dtype=torch.float32).view(1, s, 1)
+            st = torch.sin(0.013579 * dims + 0.021713 * pos + 0.123457) * (0.25)
+            return st.expand(b, s, d).to(dtype=input_embeds.dtype).contiguous()
+
+        model.initialize_recurrent_state = _pos_hashed_init  # type: ignore[method-assign]
+        eng = StaticKVIFMEngine(model, "ifm_huginn", static_kv_max_len=128)
+        self.assertIsNotNone(eng.huginn_init_state_table)
+        res = eng.verify_static_kv_parity()
+        self.assertTrue(res["passed"])
+        self.assertTrue(res["huginn_recurrent_init_check"]["pos_table_enabled"])
+        self.assertGreater(res["huginn_recurrent_init_check"]["cachelen_max_diff"], 0.01)
+        self.assertEqual(res["huginn_recurrent_init_check"]["table_vs_native_cachelen16_max_diff"], 0.0)
+        self.assertLess(res["q1_max_abs_diff"], 1e-4)
+        self.assertLess(res["q8_max_abs_diff"], 1e-4)
+
 
 if __name__ == "__main__":
     unittest.main()

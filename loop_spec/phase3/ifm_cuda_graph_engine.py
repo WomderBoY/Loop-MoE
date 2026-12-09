@@ -639,6 +639,33 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
             else model.rope.get_freqs_cis(0, self.static_kv_max_len, self.device)
         )
 
+        # Precompute exact position-indexed Huginn initial recurrent state table
+        # `[1, static_kv_max_len, D]` when `initialize_recurrent_state` depends on `cache_len`
+        # (xLLM's deterministic `_hashed_normal_state` hashes absolute position `cache_len + offset`).
+        self.huginn_init_state_table: torch.Tensor | None = None
+        if self.arch == "huginn":
+            init_mode = getattr(model, "huginn_state_init", None)
+            if init_mode == "normal":
+                use_pos_table = True
+            elif init_mode in ("zero", "input"):
+                use_pos_table = False
+            else:
+                with torch.no_grad():
+                    _d = torch.zeros((1, 1, self.model_dim), dtype=self.dtype, device=self.device)
+                    _s0 = model.initialize_recurrent_state(_d, cache_len=0)
+                    _s1 = model.initialize_recurrent_state(_d, cache_len=1)
+                    use_pos_table = bool((_s0.float() - _s1.float()).abs().max().item() > 0.0)
+            if use_pos_table:
+                with torch.no_grad():
+                    dummy_emb = torch.zeros(
+                        (1, self.static_kv_max_len, self.model_dim),
+                        dtype=self.dtype,
+                        device=self.device,
+                    )
+                    self.huginn_init_state_table = (
+                        model.initialize_recurrent_state(dummy_emb, cache_len=0).detach().contiguous()
+                    )
+
         # Active static-KV hook context (set per visit during forward / CUDA Graph capture)
         self._hook_visit_idx: int = 0
         self._hook_pos_ids: torch.Tensor | None = None
@@ -812,6 +839,12 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
         ctx = torch.matmul(w, self.v_cache[v_idx]).squeeze(1)
         return hidden + 0.1 * attn.wo(ctx)
 
+    def _init_huginn_state(self, input_embeds: torch.Tensor, pos_ids_gpu: torch.Tensor) -> torch.Tensor:
+        """CUDA-Graph-safe, exact position-indexed Huginn initial recurrent state."""
+        if self.huginn_init_state_table is not None:
+            return self.huginn_init_state_table.index_select(1, pos_ids_gpu)
+        return self.model.initialize_recurrent_state(input_embeds, cache_len=0)
+
     def _run_static_layer_visit(
         self,
         v_idx: int,
@@ -878,7 +911,7 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
                 hidden = self._run_static_layer_visit(v_idx, layer_id, hidden, freqs_step, pos_ids_gpu)
                 v_idx += 1
             input_embeds = model._recurrence_input(hidden)
-            state = model.initialize_recurrent_state(input_embeds, cache_len=0)
+            state = self._init_huginn_state(input_embeds, pos_ids_gpu)
             for r_idx in range(model.loop_times):
                 if model.input_injection is not None:
                     state = model.input_injection(state, input_embeds)
@@ -941,7 +974,7 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
                 hidden = self._run_static_layer_visit(v_idx, layer_id, hidden, freqs_step, pos_ids)
                 v_idx += 1
             input_embeds = model._recurrence_input(hidden)
-            state = model.initialize_recurrent_state(input_embeds, cache_len=0)
+            state = self._init_huginn_state(input_embeds, pos_ids)
             for _r_idx in range(cut_loop):
                 if model.input_injection is not None:
                     state = model.input_injection(state, input_embeds)
@@ -1204,11 +1237,16 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
             st_b = self.model.initialize_recurrent_state(emb8, cache_len=0)
             st_c = self.model.initialize_recurrent_state(emb8, cache_len=16)
             st_1 = self.model.initialize_recurrent_state(emb8[:, :1, :], cache_len=0)
+            pos_16 = torch.arange(16, 24, dtype=torch.long, device=self.device)
+            st_c_tbl = self._init_huginn_state(emb8, pos_16)
+            table_vs_native_diff = float((st_c.float() - st_c_tbl.float()).abs().max().item())
             huginn_check.update(
                 {
                     "repeat_max_diff": float((st_a.float() - st_b.float()).abs().max().item()),
                     "cachelen_max_diff": float((st_a.float() - st_c.float()).abs().max().item()),
                     "q1_vs_q8_slot0_max_diff": float((st_a[:, :1].float() - st_1.float()).abs().max().item()),
+                    "pos_table_enabled": bool(self.huginn_init_state_table is not None),
+                    "table_vs_native_cachelen16_max_diff": table_vs_native_diff,
                 }
             )
 
@@ -1639,7 +1677,7 @@ class StaticKVWaveFrontEngine:
         for v_idx, lid in self.prelude_visits:
             hidden = self.engine._run_static_layer_visit(v_idx, lid, hidden, freqs_g, pos_g)
         inp_emb = model._recurrence_input(hidden)
-        state = model.initialize_recurrent_state(inp_emb, cache_len=0)
+        state = self.engine._init_huginn_state(inp_emb, pos_g)
         return state, inp_emb, None, freqs_g
 
     def _run_group_coda(
