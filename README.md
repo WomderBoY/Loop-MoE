@@ -6,6 +6,7 @@
 
 | 文档 | 内容 |
 | --- | --- |
+| [A800 对比方案与最小迁移](docs/a800-comparison-and-migration-2026-12-10.md) | **2026-12-10 更新**：对齐最新 Phase 3 结果，规划与 WaveFront / LoopSpec / LoopAhead 的同模型对比，记录所需环境、权重与数据迁移 |
 | [阶段总结、Phase 2 隐患审计与 Phase 3 计划](docs/moe-loop-spec-phase2-audit-and-phase3-plan-2026-12-09.md) | **当前主文档**：Phase 1–2 结论精简盘点、四大隐患与代码审计（IFM 草稿开销、DSpark/AR 基线对齐、`B>=2` 静态退化与木桶效应）及 Phase 3 前两步攻坚方案 |
 | [自投机观察与实验设计（Phase 1 归档）](docs/moe-loop-spec-observations-and-experiments-2026-12-05.md) | Looped MoE 自投机解码原始实验设计（E1–E8）、Phase 1 实测复盘、代码审计红线（§17）与 Phase 2 初始路线 |
 | [研究笔记](docs/research-note.md) | 当前判断、相关工作和下一轮实验 |
