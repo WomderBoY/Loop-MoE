@@ -51,6 +51,10 @@ from ..phase2.ifm_phase2 import (
     _select_balanced_eval_subset,
     position_fixed_gumbel_sample,
 )
+from .triton_static_kv_kernels import (
+    triton_rms_norm_lastdim,
+    triton_static_kv_causal_gqa,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -629,14 +633,17 @@ def extract_frozen_lm_head(
 
 
 class DraftRMSNorm(nn.Module):
-    """CUDA-Graph-safe and autograd-safe FP32-accumulated RMSNorm."""
+    """CUDA-Graph-safe and autograd-safe FP32-accumulated RMSNorm (1-kernel Triton fast path on CUDA inference)."""
 
     def __init__(self, dim: int, eps: float = 1e-6) -> None:
         super().__init__()
         self.eps = float(eps)
         self.weight = nn.Parameter(torch.ones(dim))
+        self.use_fused_triton: bool = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.use_fused_triton and x.is_cuda and not torch.is_grad_enabled():
+            return triton_rms_norm_lastdim(x, self.weight, eps=self.eps)
         xf = x.float()
         y = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)
         return (y * self.weight.float()).to(x.dtype)
@@ -696,6 +703,33 @@ class DraftDecoderLayer(nn.Module):
         self.w_up = nn.Linear(model_dim, mlp_dim, bias=False)
         self.w_down = nn.Linear(mlp_dim, model_dim, bias=False)
 
+        # Optional zero-retraining inference fusion buffers (non-persistent: checkpoint-compatible!)
+        self._fused_inference: bool = False
+        self.register_buffer("_wqkv_weight", None, persistent=False)
+        self.register_buffer("_w_gate_up_weight", None, persistent=False)
+
+    def prepare_fast_inference(self) -> None:
+        """Fuse `(wq, wk, wv) -> _wqkv_weight`, `(w_gate, w_up) -> _w_gate_up_weight`, and enable Triton RMSNorm."""
+        with torch.no_grad():
+            self._wqkv_weight = torch.cat(
+                [self.wq.weight.detach(), self.wk.weight.detach(), self.wv.weight.detach()],
+                dim=0,
+            ).contiguous()
+            self._w_gate_up_weight = torch.cat(
+                [self.w_gate.weight.detach(), self.w_up.weight.detach()],
+                dim=0,
+            ).contiguous()
+        self._fused_inference = True
+        self.attn_norm.use_fused_triton = True
+        self.mlp_norm.use_fused_triton = True
+
+    def disable_fast_inference(self) -> None:
+        self._fused_inference = False
+        self._wqkv_weight = None
+        self._w_gate_up_weight = None
+        self.attn_norm.use_fused_triton = False
+        self.mlp_norm.use_fused_triton = False
+
     def _project_qkv(
         self,
         x: torch.Tensor,
@@ -704,9 +738,23 @@ class DraftDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         bsz, slen, _ = x.shape
         xn = self.attn_norm(x)
-        q = self.wq(xn).view(bsz, slen, self.n_heads, self.head_dim).transpose(1, 2)
-        k = self.wk(xn).view(bsz, slen, self.n_kv_heads, self.head_dim).transpose(1, 2)
-        v = self.wv(xn).view(bsz, slen, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        if (
+            self._fused_inference
+            and (not self.training)
+            and (not torch.is_grad_enabled())
+            and self._wqkv_weight is not None
+        ):
+            qkv = F.linear(xn, self._wqkv_weight)
+            q_dim = self.n_heads * self.head_dim
+            kv_dim = self.n_kv_heads * self.head_dim
+            q, k, v = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+            q = q.view(bsz, slen, self.n_heads, self.head_dim).transpose(1, 2)
+            k = k.view(bsz, slen, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            v = v.view(bsz, slen, self.n_kv_heads, self.head_dim).transpose(1, 2)
+        else:
+            q = self.wq(xn).view(bsz, slen, self.n_heads, self.head_dim).transpose(1, 2)
+            k = self.wk(xn).view(bsz, slen, self.n_kv_heads, self.head_dim).transpose(1, 2)
+            v = self.wv(xn).view(bsz, slen, self.n_kv_heads, self.head_dim).transpose(1, 2)
         q = _apply_rope(q, cos, sin)
         k = _apply_rope(k, cos, sin)
         return q, k, v
@@ -718,7 +766,17 @@ class DraftDecoderLayer(nn.Module):
             y = F.dropout(y, p=self.dropout, training=True)
         x = x + y
         xm = self.mlp_norm(x)
-        m = self.w_down(F.silu(self.w_gate(xm)) * self.w_up(xm))
+        if (
+            self._fused_inference
+            and (not self.training)
+            and (not torch.is_grad_enabled())
+            and self._w_gate_up_weight is not None
+        ):
+            gu = F.linear(xm, self._w_gate_up_weight)
+            gate, up = gu.chunk(2, dim=-1)
+            m = self.w_down(F.silu(gate) * up)
+        else:
+            m = self.w_down(F.silu(self.w_gate(xm)) * self.w_up(xm))
         if self.dropout > 0.0 and self.training:
             m = F.dropout(m, p=self.dropout, training=True)
         return x + m
@@ -774,25 +832,22 @@ class DraftDecoderLayer(nn.Module):
         pos_tensor: torch.Tensor,
         k_cache_layer: torch.Tensor,
         v_cache_layer: torch.Tensor,
-        attn_mask_s: torch.Tensor,
+        attn_mask_s: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Single-token CUDA-Graph-safe decode step writing into static KV buffer in-place.
 
-        `k_cache_layer` / `v_cache_layer`: `[1, n_kv_heads, max_seq_len, head_dim]`.
-        `pos_tensor`: `[1]` LongTensor on device (zero CPU/Python int!).
-        `attn_mask_s`: `[1, 1, 1, max_seq_len]` BoolTensor (`True` for positions `<= pos_tensor`).
+        Uses fused `triton_static_kv_causal_gqa` on CUDA (zero mask allocation, zero scanning
+        beyond `pos_tensor`) with exact PyTorch SDPA fallback on CPU.
         """
         q, k_new, v_new = self._project_qkv(x, cos_s, sin_s)
         k_cache_layer.index_copy_(2, pos_tensor, k_new)
         v_cache_layer.index_copy_(2, pos_tensor, v_new)
-        attn_out = F.scaled_dot_product_attention(
+        attn_out = triton_static_kv_causal_gqa(
             q,
             k_cache_layer,
             v_cache_layer,
+            pos_tensor,
             attn_mask=attn_mask_s,
-            dropout_p=0.0,
-            is_causal=False,
-            enable_gqa=self.use_gqa,
         )
         return self._finish_block(x, attn_out)
 
@@ -843,7 +898,38 @@ class IFMLightweightDraftHead(nn.Module):
         cos_c, sin_c = _build_rope_cache(self.max_seq_len, self.head_dim, theta=self.rope_theta)
         self.register_buffer("cos_cache", cos_c, persistent=False)
         self.register_buffer("sin_cache", sin_c, persistent=False)
+        self._fast_inference_enabled: bool = False
+        self.register_buffer("_cos_inf", None, persistent=False)
+        self.register_buffer("_sin_inf", None, persistent=False)
         self._init_weights()
+
+    @property
+    def is_fast_inference_enabled(self) -> bool:
+        return bool(self._fast_inference_enabled)
+
+    def prepare_fast_inference(self) -> IFMLightweightDraftHead:
+        """Zero-retraining inference fusion: fused QKV, fused Gate+Up, Triton RMSNorm, pre-cast RoPE tables."""
+        self.eval()
+        self.h_norm.use_fused_triton = True
+        self.e_norm.use_fused_triton = True
+        for layer in self.layers:
+            layer.prepare_fast_inference()
+        param_dtype = next(self.parameters()).dtype
+        with torch.no_grad():
+            self._cos_inf = self.cos_cache.to(dtype=param_dtype).contiguous()
+            self._sin_inf = self.sin_cache.to(dtype=param_dtype).contiguous()
+        self._fast_inference_enabled = True
+        return self
+
+    def disable_fast_inference(self) -> IFMLightweightDraftHead:
+        self.h_norm.use_fused_triton = False
+        self.e_norm.use_fused_triton = False
+        for layer in self.layers:
+            layer.disable_fast_inference()
+        self._cos_inf = None
+        self._sin_inf = None
+        self._fast_inference_enabled = False
+        return self
 
     def _init_weights(self) -> None:
         for mod in self.modules():
@@ -1066,6 +1152,7 @@ class StaticKVDraftRunner:
         max_seq_len: int | None = None,
         dtype: torch.dtype | None = None,
         device: torch.device | None = None,
+        enable_fast_inference: bool | None = None,
     ) -> None:
         self.head = draft_head
         self.target_model = target_model
@@ -1079,6 +1166,11 @@ class StaticKVDraftRunner:
         self.device = device or first_p.device
         self.dtype = dtype or first_p.dtype
 
+        if enable_fast_inference is None:
+            enable_fast_inference = self.device.type == "cuda"
+        if enable_fast_inference:
+            self.head.prepare_fast_inference()
+
         self.k_cache = torch.zeros(
             (draft_head.num_layers, 1, draft_head.n_kv_heads, self.max_seq_len, draft_head.head_dim),
             dtype=self.dtype,
@@ -1090,6 +1182,16 @@ class StaticKVDraftRunner:
 
         # CUDA Graph cache keyed by draft horizon `k`
         self._graphs: dict[int, dict[str, Any]] = {}
+
+    def _rope_tables(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self.head._cos_inf is not None
+            and self.head._sin_inf is not None
+            and self.head._cos_inf.device == self.device
+            and self.head._cos_inf.dtype == self.dtype
+        ):
+            return self.head._cos_inf, self.head._sin_inf
+        return self.head.cos_cache, self.head.sin_cache
 
     def reset_kv(self, *, clear_buffers: bool = False) -> None:
         self.cache_len = 0
@@ -1168,13 +1270,15 @@ class StaticKVDraftRunner:
         out_h_last: torch.Tensor,
     ) -> None:
         """Pure-GPU `k`-step rollout body safe for FULL CUDA Graph capture (zero Python ints!)."""
+        cos_tbl, sin_tbl = self._rope_tables()
+        use_mask = self.device.type != "cuda"
         h_cur = h_in
         tok_cur = tok_in
         for s in range(k):
             pos_s = base_pos + s  # [1] LongTensor on GPU
-            cos_s = self.head.cos_cache.index_select(0, pos_s)  # [1, head_dim]
-            sin_s = self.head.sin_cache.index_select(0, pos_s)  # [1, head_dim]
-            attn_mask_s = (self.pos_arange <= pos_s).view(1, 1, 1, self.max_seq_len)
+            cos_s = cos_tbl.index_select(0, pos_s)  # [1, head_dim]
+            sin_s = sin_tbl.index_select(0, pos_s)  # [1, head_dim]
+            attn_mask_s = (self.pos_arange <= pos_s).view(1, 1, 1, self.max_seq_len) if use_mask else None
 
             tok_emb = self.target_model.embed(tok_cur)
             x = self.head.fuse_inputs(h_cur, tok_emb)
@@ -1232,11 +1336,13 @@ class StaticKVDraftRunner:
         draft_probs: list[float] = []
         h_outs: list[torch.Tensor] = []
 
+        cos_tbl, sin_tbl = self._rope_tables()
+        use_mask = self.device.type != "cuda"
         for s in range(k):
             pos_s = base_pos + s
-            cos_s = self.head.cos_cache.index_select(0, pos_s)
-            sin_s = self.head.sin_cache.index_select(0, pos_s)
-            attn_mask_s = (self.pos_arange <= pos_s).view(1, 1, 1, self.max_seq_len)
+            cos_s = cos_tbl.index_select(0, pos_s)
+            sin_s = sin_tbl.index_select(0, pos_s)
+            attn_mask_s = (self.pos_arange <= pos_s).view(1, 1, 1, self.max_seq_len) if use_mask else None
 
             tok_emb = self.target_model.embed(tok_t)
             x = self.head.fuse_inputs(h_t, tok_emb)
@@ -1426,18 +1532,19 @@ class StaticKVDraftRunner:
         tok_buf_l = torch.tensor([[5]], dtype=torch.long, device=self.device)
         pos_buf_l = torch.tensor([p_len], dtype=torch.long, device=self.device)
 
+        cos_tbl_l, sin_tbl_l = self._rope_tables()
+
         def _layers_only_fn():
             h_c = h_buf_l
             for s in range(k):
                 pos_s = pos_buf_l + s
-                cos_s = self.head.cos_cache.index_select(0, pos_s)
-                sin_s = self.head.sin_cache.index_select(0, pos_s)
-                mask_s = (self.pos_arange <= pos_s).view(1, 1, 1, self.max_seq_len)
+                cos_s = cos_tbl_l.index_select(0, pos_s)
+                sin_s = sin_tbl_l.index_select(0, pos_s)
                 tok_emb = self.target_model.embed(tok_buf_l)
                 x = self.head.fuse_inputs(h_c, tok_emb)
                 for li, layer in enumerate(self.head.layers):
                     x = layer.forward_static_kv_step(
-                        x, cos_s, sin_s, pos_s, self.k_cache[li], self.v_cache[li], mask_s
+                        x, cos_s, sin_s, pos_s, self.k_cache[li], self.v_cache[li], None
                     )
                 h_c = x
             return h_c
@@ -1491,6 +1598,7 @@ class StaticKVDraftRunner:
             "prefix_len": p_len,
             "flush_mib": int(flush_mib),
             "cudagraph_captured": True,
+            "fast_inference_enabled": bool(self.head.is_fast_inference_enabled),
             "cudagraph_parity_exact": bool(cg_parity_exact),
             "cudagraph_prob_max_diff": cg_prob_max_diff,
             "warm": _fmt(warm_raw),
