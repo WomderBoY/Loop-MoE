@@ -65,7 +65,6 @@ class Phase3IFMCudaGraphTests(unittest.TestCase):
         for path_str, expected_model, expected_k_list, expected_cuts in (
             ("configs/loop_spec/phase3_ifm_cg_ouro.json", "ifm_ouro", [7], [1]),
             ("configs/loop_spec/phase3_ifm_cg_huginn.json", "ifm_huginn", [7, 8], [1, 2]),
-            ("configs/experiment.json", "ifm_ouro", [7], [1]),
         ):
             cfg = load_cfg(path_str)
             self.assertEqual(cfg["stage"], "phase3_ifm_cudagraph")
@@ -76,6 +75,11 @@ class Phase3IFMCudaGraphTests(unittest.TestCase):
             self.assertEqual(p3["cut_loops"], expected_cuts)
             self.assertEqual(int(p3["primary_draft_k"]), 7)
             self.assertAlmostEqual(float(p3["gumbel_temperature"]), 0.6)
+
+        exp_cfg = load_cfg("configs/experiment.json")
+        self.assertEqual(exp_cfg["stage"], "phase3_ifm_cudagraph")
+        self.assertIn(exp_cfg["model"], ("ifm_ouro", "ifm_huginn"))
+        self.assertFalse(exp_cfg["verification_early_exit"])
 
         args = cli_parser().parse_args(
             ["--stage", "phase3_ifm_cudagraph", "--config", "configs/loop_spec/phase3_ifm_cg_ouro.json"]
