@@ -45,6 +45,7 @@ def parser():
             "phase1_ifm",
             "phase2_ifm",
             "phase3_ifm_draft_head",
+            "phase3_ifm_cudagraph",
         ],
     )
     p.add_argument("--model-dir", default="models")
@@ -220,6 +221,18 @@ def main(argv=None):
             if not args.xllm_loop_dir:
                 raise ValueError("phase3_ifm_draft_head requires --xllm-loop-dir")
             run_phase3_ifm_draft_head(
+                cfg,
+                Path(args.model_dir) / cfg["local_dir"],
+                Path(args.xllm_loop_dir),
+                out,
+            )
+            return
+        if stage == "phase3_ifm_cudagraph":
+            from .phase3.ifm_cuda_graph_engine import run_phase3_ifm_cudagraph
+
+            if not args.xllm_loop_dir:
+                raise ValueError("phase3_ifm_cudagraph requires --xllm-loop-dir")
+            run_phase3_ifm_cudagraph(
                 cfg,
                 Path(args.model_dir) / cfg["local_dir"],
                 Path(args.xllm_loop_dir),

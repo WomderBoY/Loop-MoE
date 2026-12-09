@@ -1,0 +1,21 @@
+<signal name="ar_cg_ms_per_tok" label="AR (q=1) CUDA Graph" unit="ms/tok" digits="2" better="lower" />
+<signal name="lockstep_ms_per_tok" label="DraftHead + Lockstep (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="lockstep_shed_ms_per_tok" label="DraftHead + Lockstep + Shed (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="wf_ms_per_tok" label="DraftHead + WaveFront (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="wf_shed_ms_per_tok" label="DraftHead + WaveFront + Shed (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="ngram_lockstep_ms_per_tok" label="N-gram + Lockstep (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="ngram_lockstep_shed_ms_per_tok" label="N-gram + Lockstep + Shed (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="lockstep_shed_speedup_vs_ar" label="Lockstep+Shed Speedup vs AR" unit="x" digits="3" better="higher" />
+<signal name="shed_gain_vs_lockstep_pct" label="Shed Net Gain vs Lockstep (T=0)" unit="%" digits="2" better="higher" />
+<signal name="ngram_shed_gain_vs_lockstep_pct" label="N-gram Shed Gain vs Lockstep" unit="%" digits="2" better="higher" />
+<signal name="mean_accepted_len" label="Mean Accepted Len (k=7)" unit="tok" digits="2" better="higher" />
+<signal name="calib_probe_auroc_l1" label="Calib Loop-1 Probe AUROC" digits="3" better="higher" />
+<signal name="greedy_shed_vs_lockstep_exact" label="Greedy Shed vs Lockstep Parity" scale="100" unit="%" digits="1" better="higher" />
+<signal name="greedy_lockstep_vs_ar_exact" label="Greedy Lockstep vs AR Parity" scale="100" unit="%" digits="1" better="higher" />
+<signal name="gumbel_shed_ms_per_tok" label="Gumbel T=0.6 Lockstep+Shed (E2E)" unit="ms/tok" digits="2" better="lower" />
+<signal name="gumbel_shed_gain_vs_lockstep_pct" label="Gumbel T=0.6 Shed Gain vs Lockstep" unit="%" digits="2" better="higher" />
+<signal name="gumbel_shed_vs_lockstep_exact" label="Gumbel T=0.6 Shed vs Lockstep Parity" scale="100" unit="%" digits="1" better="higher" />
+<signal name="two_stage_parity_ok" label="Two-Stage Graph Parity" digits="0" labels='{"1":"PASS","0":"FAIL"}' />
+<view headline="lockstep_shed_speedup_vs_ar shed_gain_vs_lockstep_pct greedy_shed_vs_lockstep_exact gumbel_shed_vs_lockstep_exact">
+  <stats of="ar_cg_ms_per_tok lockstep_ms_per_tok lockstep_shed_ms_per_tok wf_ms_per_tok wf_shed_ms_per_tok ngram_lockstep_ms_per_tok ngram_lockstep_shed_ms_per_tok lockstep_shed_speedup_vs_ar shed_gain_vs_lockstep_pct ngram_shed_gain_vs_lockstep_pct mean_accepted_len calib_probe_auroc_l1 greedy_shed_vs_lockstep_exact greedy_lockstep_vs_ar_exact gumbel_shed_ms_per_tok gumbel_shed_gain_vs_lockstep_pct gumbel_shed_vs_lockstep_exact two_stage_parity_ok" />
+</view>

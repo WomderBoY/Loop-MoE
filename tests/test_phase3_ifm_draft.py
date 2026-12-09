@@ -62,7 +62,6 @@ class Phase3IFMDraftTests(unittest.TestCase):
         for path_str, expected_model, expected_k_list in (
             ("configs/loop_spec/phase3_ifm_draft_ouro.json", "ifm_ouro", [7]),
             ("configs/loop_spec/phase3_ifm_draft_huginn.json", "ifm_huginn", [7, 8]),
-            ("configs/experiment.json", "ifm_ouro", [7]),
         ):
             cfg = load_cfg(path_str)
             self.assertEqual(cfg["stage"], "phase3_ifm_draft_head")
@@ -75,6 +74,9 @@ class Phase3IFMDraftTests(unittest.TestCase):
             self.assertAlmostEqual(float(p3["acc_gate_threshold"]), 1.8)
             self.assertAlmostEqual(float(p3["latency_gate_ms"]), 2.5)
             self.assertEqual(int(p3["bench_flush_mib"]), 256)
+
+        exp_cfg = load_cfg("configs/experiment.json")
+        self.assertFalse(exp_cfg["verification_early_exit"])
 
         args = cli_parser().parse_args(
             ["--stage", "phase3_ifm_draft_head", "--config", "configs/loop_spec/phase3_ifm_draft_ouro.json"]
