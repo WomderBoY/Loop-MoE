@@ -56,7 +56,7 @@ LoopAhead 的预训练头绑定其 dense 目标模型与词表，不能直接用
 6. **计时包含全部解码工作。** 主指标为实际 decode 墙钟 / 实际提交 token，包含草稿生成、所有 loop、探针、CPU/GPU 同步、采样、回滚及调度；同时报告 CUDA Event 设备时间作为分解。另报含 prefill 的端到端请求时间、TTFT、tokens/s、接受长度、有效桶分布及峰值显存。不能以 verify-only 时间声称端到端加速。
 7. **避免测量噪声和调参泄漏。** 相同 GPU UUID，顺序运行方法，不并发占同卡；先充分 warmup/JIT/capture，再以至少 5 次、交错随机顺序测量。保存逐请求原始时间，用配对 bootstrap 给 95% CI。标准计时不主动冲刷 L2；Cold-L2 仅作独立机理分析。
 
-已有 192 条 expanded prompt 可复核历史趋势，但已经参与过方法选择，不能称为从未接触的新测试集。保留原始来源和输入哈希，明确 calibration/eval 分割。正式主表另冻结未用于调参的 GSM8K / MBPP或HumanEval / text 输入；准确率使用原任务标准协议及正常 EOS，不能把路由采样 prompt 的回答后缀当作 benchmark 评分协议。新头沿用 train-only 语料，并对所有评测输入重新做去重审计。迁移现有 21 MB 的纯文本训练语料供后续适配，不迁移大型 teacher 特征缓存。
+已有 192 条 expanded prompt 可复核历史趋势，但已经参与过方法选择，不能称为从未接触的新测试集。保留原始来源和输入哈希，明确 calibration/eval 分割。正式主表另冻结未用于调参的 GSM8K / MBPP或HumanEval / text 输入；准确率使用原任务标准协议及正常 EOS，不能把路由采样 prompt 的回答后缀当作 benchmark 评分协议。新头沿用 train-only 语料，并对所有评测输入重新做去重审计。迁移现有 21 MB 的 train-split 原始文本供后续适配，训练前仍需运行现有去重流程，不迁移大型 teacher 特征缓存。
 
 ## 4. 本次迁移范围与路径
 
@@ -68,19 +68,19 @@ A800 独立目录：`/data/home/wangbangyuan/loop-compare-a800`，不覆盖两�
 | `envs/ifm/` | 实际 Phase 3 IFM 环境：Python 3.11.18、Torch 2.13.0+cu130、Transformers 5.15.0、Triton 3.7.1 |
 | `envs/inkling/` | 实际 Phase 3 Inkling 锁定环境：Python 3.12.3、Torch 2.14.0+cu130、Transformers 5.24.1、vLLM 0.35.0rc1.dev55+g7cc0ac013、Triton 3.8.0 |
 | `artifacts/` | 两个 IFM best 草稿头、最新 B1/ragged 探针、prompt 分割、训练审计及必要结果摘要 |
-| `datasets/` | 已缓存 GSM8K、HumanEval、MATH500、pinned 评测输入、expanded prompts 和去重后的 train-only 语料 |
+| `datasets/` | 已缓存 GSM8K、HumanEval、MATH500、pinned 评测输入、expanded prompts、MBPP 原始题库和 train-split 原始语料（配去重审计） |
 | `xllm-loop/` | IFM 依赖源码 `755c7b3a91081fe0f83500eabd53bd2490b8b745` |
 | `upstream/` | 三个对照方法所需源码、配置和安装要求，不下载全部 dense 模型 |
 | `code/` | 本仓库的最新 IFM Ouro、IFM Huginn、Inkling 实验分支独立快照，不互相覆盖或草率合并 |
 | `migration/` | 文件大小、SHA256、环境版本、检查日志及最终状态 |
 
-不迁移旧路由 traces、全部 runs、训练优化器状态、teacher feature 缓存、其他方向的模型、PRO 5000 的 Triton/CUDA Graph 编译缓存。A800 需为 SM80 重新 JIT。
+不迁移旧路由 traces、全部 runs、训练优化器状态、teacher feature 缓存、其他方向的模型、PRO 5000 的 Triton/CUDA Graph 编译缓存。A800 需为 SM80 重新 JIT。已按原工具链锁下载并校验 Python 3.12 开发头文件，在用户目录解包供 Triton 使用，不修改系统 Python。
 
 ### 传输选择
 
-以同一 127.7 MB 草稿头实测两机直传：5.71 秒，约 22 MB/s；A800 从 HF 镜像分段获取同一 IFM shard：20.09 秒约 10.9 MB，约 0.54 MB/s。因此使用临时只读 rsync 授权直接从 PRO 5000 拉取，支持断点续传并并行传三个模型；文件不经过 Mac 中转。完成校验后撤销临时授权和私钥。
+以同一 127.7 MB 草稿头实测两机直传：5.71 秒，约 22 MB/s；A800 从 HF 镜像分段获取同一 IFM shard：20.09 秒约 10.9 MB，约 0.54 MB/s。因此使用临时只读 rsync 授权直接从 PRO 5000 拉取，支持断点续传并并行传输；文件不经过 Mac 中转。后续补查 A800 共享目录，发现 `/data1/models/Inkling-2-Mini` 的主权重和 MTP 与源机 SHA256 完全相同，改为从本机磁盘复制到独立目录，停止其剩余网络传输。最终 IFM 权重直传、Inkling 权重本机复用。完成校验后撤销临时授权和私钥。
 
-IFM 环境优先复用 A800 已有的相同 Torch/Python 文件，并通过 checksum rsync 补齐差异，避免重复传输大型依赖。原有持久 Inkling venv 仍是较旧的 vLLM 0.34 nightly，因此没有照搬它；按最新运行的 resolved requirements，从源机缓存恢复 CPython 3.12 对应的 205 个 wheel 安装快照，再迁移。保留原 lock 及恢复映射，导入版本与实际 Phase 3 结果一致。
+IFM 环境优先复用 A800 已有的相同 Torch/Python 文件，并通过 checksum rsync 补齐差异，避免重复传输大型依赖。原有持久 Inkling venv 仍是较旧的 vLLM 0.34 nightly，因此没有照搬它；按最新运行的 resolved requirements，从源机缓存恢复 CPython 3.12 对应的 205 个 wheel 安装快照，再迁移。恢复 wheel 的 console entry points 与 data scripts，并逐一核对 205 个安装版本。保留原 lock 及恢复映射，导入版本与实际 Phase 3 结果一致。
 
 三篇作者环境的依赖版本并不一致；例如 LoopAhead 固定 Torch 2.6 / Python 3.10，LoopSpec 有自己的 SGLang 锁。本轮保留其安装要求和源码，不把这些相互冲突的环境混装进现有主干环境。后续在统一 IFM/Inkling 后端移植算法时补齐所需依赖；官方 dense 原表的独立复现不属于本次最小迁移范围。
 
@@ -91,4 +91,4 @@ IFM 环境优先复用 A800 已有的相同 Torch/Python 文件，并通过 chec
 - 最新代码与三份官方源码固定到明确 commit；tokenizer/输入可离线读取。
 - 不启动正式 benchmark 或新训练；模型级集成和三种算法的 MoE 移植仍是后续实验工作，不能把“文件与环境已就绪”写成“所有基线已验证可运行”。
 
-实际完成状态、文件统计和迁移后的检查结果见 `migration/verification.json`；本文件末尾将在迁移完成后补充验收摘要。
+实际完成状态、文件统计和迁移后的检查结果见 `migration/verification.json`。
