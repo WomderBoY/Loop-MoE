@@ -45,6 +45,7 @@ def parser():
             "phase1_ifm",
             "phase2_p0a_probe_brake",
             "phase2_p0b_engine",
+            "phase3_step1a_inkling",
         ],
     )
     p.add_argument("--model-dir", default="models")
@@ -211,6 +212,11 @@ def main(argv=None):
             from .phase2.inkling_two_stage_engine import run_phase2_p0b
 
             run_phase2_p0b(cfg, Path(args.model_dir) / cfg["local_dir"], out)
+            return
+        if stage == "phase3_step1a_inkling":
+            from .phase3.inkling_step1 import run_phase3_step1a
+
+            run_phase3_step1a(cfg, Path(args.model_dir) / cfg["local_dir"], out)
             return
         from .runtime import create_adapter
 

@@ -1,39 +1,15 @@
-"""Phase 2 P0-B: Inkling-2-Mini Real vLLM Two-Stage Bucketed CUDA-Graph Engine.
+"""Inkling-2-Mini two-stage FULL CUDA Graph primitives shared by Phase 2/3.
 
-Implements the complete end-to-end two-stage lossless throttling system on Inkling-2-Mini
-in vLLM Model Runner V2 (`vllm 0.35.0rc1.dev55+g7cc0ac013`), strictly obeying ALL Phase 1
-code-audit constraints (§17.1, §17.3, §17.4, §17.5, §17.6):
+The calibrated h_loop1 probe runs inside Stage A (Prelude + Loop 1).
+A tiny pinned decision transfer selects a Stage-B graph for the remaining
+loops and Coda. At B=1 all buckets bind directly to carry-buffer prefixes;
+only sequence-length/query-boundary metadata is adjusted before sampling.
+Mixed prefill/decode bypasses shedding, including with native async scheduling.
 
-  - Stage 1 (Pre-Entry Adaptive Brake): reads exact post-Coda output entropy / top-1 prob /
-    logit margin from the ALREADY-COMPUTED anchor row logits inside `runner.sample()` (~5 us,
-    zero extra lm_head GEMM) plus causal acceptance EMA, and skips the 2.74 ms DSpark query
-    pass (`speculator.propose(..., num_speculative_tokens=0)` keeps DSpark context KV in sync)
-    to fall back to a native 8.87 ms `q=1` AR FULL CUDA Graph on high-risk steps.
-  - Stage 2 (Loop-1 Physical Mid-Loop Shedding, §17.4):
-      1. Splits `Inkling2LoopModel.forward` into:
-         - Stage A (`visits 0..17`, Prelude + Loop 1) + in-graph `ZeroOverheadLoop1Probe`
-           (pure `h_loop1` linear head, ~15 us, ZERO MoE hooks, ZERO DSpark softmax,
-           ZERO lm_head GEMM, trained strictly on uncontaminated calib slots per §17.6),
-         - One 4-byte pinned D2H sync of `q_B in {1, 2, 4, 8}` and `keep_k[:B]`,
-         - Stage B (`visits 18..47`, Loop 2 + Loop 3 + 1.82x heavy Coda) replaying a
-           pre-captured compact FULL CUDA Graph `(B, q_B)`.
-      2. Synchronously slices `stack[0]`, `prelude_partial`, `prelude_dests`, `bank`,
-         Stage-A `aux_hidden_states`, `positions`, `input_ids`, `seq_lens`, `query_start_loc`,
-         `slot_mappings`, and persistent `InklingSconvMetadataBuilder` buffers (`seq_idx_buffer`,
-         `query_start_buffer`) into compact `[B * q_B]` layout.
-      3. Guarantees forced rejection of shed slots: at `B=1` shed slots are structurally
-         absent from `input_batch_B`; at `B>1` any bucket-padded row (`local_pos > keep_k[b]`)
-         has `input_ids_B[row] = -1` so `RejectionSampler` deterministically rejects it and
-         vLLM's native `post_update` rolls back Prelude+Loop-1 KV and `sconv` positions.
-      4. Zero DSpark state contamination: `speculator.propose()` receives the mutually
-         consistent compact `input_batch_B`, `hidden_states_B`, and `aux_hidden_states_B`.
-  - §17.1 Strict T>0 Mathematical Losslessness: `PositionFixedGumbelVerifier` couples BOTH
-    DSpark sequential drafting and target verification to vLLM's exact `gumbel_sample`
-    (`is_drafting=False`, keyed by `(seed, pos)`, with `use_flashinfer=False` on AR),
-    yielding 100.0% token-for-token equality with plain AR at T=0.6 under any shedding policy.
-  - §17.5 Single-Pass No-Hook CUDA-Event Timing: explicit warmup of all `(B, q)` shapes
-    followed by single-pass CUDA-event TTFT (end of step 0 prefill) and decode TPOT
-    (end of step 0 -> end of generation), eliminating `max_tokens=1` double-run subtraction.
+Phase 3 uses phase3.inkling_step1 for aligned baseline initialization, dual
+stopping regimes, exact three-way comparisons and untimed diagnostics.
+Historical Phase 2 reports and the CPU PreEntryBrakeController API remain
+readable, but pre-entry braking is no longer installed on model runners.
 """
 
 from __future__ import annotations
@@ -58,7 +34,10 @@ import torch.nn.functional as F
 from ..phase1.prompts import format_prompt_for_inkling, load_phase1_prompts
 from ..phase1.stats import DEFAULT_BOOTSTRAP_SEED, bootstrap_mean_ci, paired_bootstrap_diff
 
-STAGE_B_KEEP_BUCKETS: tuple[int, ...] = (0, 1, 3, 7)  # q_B = 1 + keep_k in {1, 2, 4, 8}
+STAGE_B_KEEP_BUCKETS_COARSE = (0, 1, 3, 7)
+STAGE_B_KEEP_BUCKETS_FINE = (0, 1, 2, 3, 4, 5, 7)
+STAGE_B_KEEP_BUCKETS = STAGE_B_KEEP_BUCKETS_COARSE  # historical Phase 2 API
+UNIFIED_CUDAGRAPH_CAPTURE_SIZES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 56, 64, 72, 80, 96, 112, 128, 160, 192, 224, 256, 288]
 STAGE_B_Q_BUCKETS: tuple[int, ...] = (1, 2, 4, 8)
 GEO_SCALAR_DIM: int = 6  # slot_norm, is_slot1, h_cos_sim, h_parent_norm, h_child_norm, h_diff_norm
 
@@ -126,13 +105,19 @@ def compute_geo_scalars_from_h(
 class ZeroOverheadLoop1Probe(nn.Module):
     """Pure `h_loop1` linear Coda-Bypass probe running 100% inside Stage-A CUDA Graph (~15 us).
 
-    Takes ONLY `h_loop1` (`[B, q_A, D]`) and emits per-request `keep_k in {0, 1, 3, 7}` and
-    batch uniform bucket `q_B in {1, 2, 4, 8}` using exact Bayes-optimal expected-TPOT
+    Takes ONLY `h_loop1` (`[B, q_A, D]`) and emits configured per-request keep
+    lengths and a rectangular batch bucket using exact Bayes-optimal expected-TPOT
     selection over causal prefix survival `P_j = prod_{s=1..j} p_hat_s`.
     """
 
-    def __init__(self, hidden_dim: int = 2304, draft_k: int = 7) -> None:
+    def __init__(self, hidden_dim: int = 2304, draft_k: int = 7,
+                 bucket_keep_k: tuple[int, ...] = STAGE_B_KEEP_BUCKETS_FINE) -> None:
         super().__init__()
+        if bucket_keep_k == STAGE_B_KEEP_BUCKETS_FINE and draft_k != 7:
+            bucket_keep_k = tuple(k for k in bucket_keep_k if k < draft_k) + (draft_k,)
+        if (draft_k < 1 or not bucket_keep_k or tuple(sorted(set(bucket_keep_k))) != bucket_keep_k
+                or bucket_keep_k[0] != 0 or bucket_keep_k[-1] != draft_k):
+            raise ValueError("Buckets must be sorted, unique and span 0..draft_k")
         self.hidden_dim = hidden_dim
         self.draft_k = draft_k
         self.h_norm = nn.LayerNorm(hidden_dim)
@@ -146,8 +131,8 @@ class ZeroOverheadLoop1Probe(nn.Module):
         # Precomputed slot indices [1..draft_k]
         self.register_buffer("slot_idx_1based", torch.arange(1, draft_k + 1, dtype=torch.int32))
         # Bucket costs for keep_k in {0, 1, 3, 7} (calibrated on calib split / Stage-B latencies)
-        self.register_buffer("bucket_keep_k", torch.tensor([0, 1, 3, 7], dtype=torch.int32))
-        self.register_buffer("bucket_step_cost_ms", torch.tensor([13.10, 13.70, 14.83, 16.30], dtype=torch.float32))
+        self.register_buffer("bucket_keep_k", torch.tensor(bucket_keep_k, dtype=torch.int32))
+        self.register_buffer("bucket_step_cost_ms", torch.tensor([13.10 + 3.20 * k / draft_k for k in bucket_keep_k], dtype=torch.float32))
         # Optional survival-floor fallback mode (`policy_mode`: 0=bayes_tpot, 1=survival_threshold)
         self.register_buffer("survival_threshold", torch.tensor(0.20, dtype=torch.float32))
         self.policy_mode: str = "bayes_tpot"
@@ -162,7 +147,7 @@ class ZeroOverheadLoop1Probe(nn.Module):
         sb0 = float(stage_b_ms_by_keep_k[0])
         costs = [
             float(fixed_step_ms + sb0 + cost_scale * (float(stage_b_ms_by_keep_k[m]) - sb0))
-            for m in STAGE_B_KEEP_BUCKETS
+            for m in self.bucket_keep_k.cpu().tolist()
         ]
         self.bucket_step_cost_ms.copy_(torch.tensor(costs, dtype=torch.float32, device=self.bucket_step_cost_ms.device))
 
@@ -187,34 +172,22 @@ class ZeroOverheadLoop1Probe(nn.Module):
         logits = self.forward_slot_logits(h_loop1_3d)
         p_slot = torch.sigmoid(logits / self.temperature.clamp_min(0.05)).clamp(1e-6, 1.0 - 1e-6)
         surv = torch.cumprod(p_slot, dim=-1)  # [B, k]
-        k = int(surv.shape[1])
-
         if self.policy_mode == "survival_threshold":
-            # Longest prefix where surv >= threshold, quantized up to {0, 1, 3, 7}
+            # Longest surviving prefix, quantized upward to the configured buckets.
             above = (surv >= self.survival_threshold).to(torch.int32)
             # Monotonic prefix count (surv is already monotonically decreasing)
             prefix_k = above.sum(dim=-1)  # [B] in 0..k
             # Quantize up to smallest bucket >= prefix_k
-            keep_k = torch.where(
-                prefix_k <= 0,
-                torch.zeros_like(prefix_k),
-                torch.where(
-                    prefix_k <= 1,
-                    torch.ones_like(prefix_k),
-                    torch.where(prefix_k <= 3, torch.full_like(prefix_k, 3), torch.full_like(prefix_k, k)),
-                ),
-            ).to(torch.int32)
+            bucket_idx = (prefix_k[:, None] > self.bucket_keep_k[None, :]).sum(dim=-1)
+            keep_k = self.bucket_keep_k[bucket_idx].to(torch.int32)
         else:
-            # Bayes-optimal expected TPOT across buckets m in {0, 1, 3, 7} (clipped to k)
+            # Bayes-optimal expected TPOT across the configured keep lengths.
             # E[committed | m] = 1 + sum_{j=1..m} surv[:, j-1]
-            c0 = torch.ones((surv.shape[0],), dtype=torch.float32, device=surv.device)
-            c1 = 1.0 + surv[:, : min(1, k)].sum(dim=-1)
-            c3 = 1.0 + surv[:, : min(3, k)].sum(dim=-1)
-            c7 = 1.0 + surv.sum(dim=-1)
-            exp_comm = torch.stack([c0, c1, c3, c7], dim=-1)  # [B, 4]
+            cs = torch.cat([torch.zeros_like(surv[:, :1]), torch.cumsum(surv, dim=-1)], dim=-1)
+            exp_comm = 1.0 + cs[:, self.bucket_keep_k.long()]
             objs = self.bucket_step_cost_ms.unsqueeze(0) / exp_comm.clamp_min(1e-5)  # [B, 4]
             best_idx = objs.argmin(dim=-1)  # [B]
-            keep_k = self.bucket_keep_k[best_idx].clamp_max(k).to(torch.int32)
+            keep_k = self.bucket_keep_k[best_idx].to(torch.int32)
 
         q_b_scalar = (keep_k.max() + 1).reshape(1).to(torch.int32)
         return keep_k, q_b_scalar, surv
@@ -230,6 +203,7 @@ def train_zero_overhead_loop1_probe(
     device: torch.device | None = None,
     epochs: int = 24,
     batch_size: int = 256,
+    bucket_keep_k: tuple[int, ...] = STAGE_B_KEEP_BUCKETS_COARSE,
 ) -> tuple[ZeroOverheadLoop1Probe, dict[str, Any]]:
     """Train ZeroOverheadLoop1Probe strictly on uncontaminated `calib` slots (§17.6) and verify on `eval`."""
     dev = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -291,7 +265,7 @@ def train_zero_overhead_loop1_probe(
             va_m = torch.as_tensor(fold_ids == f, device=dev)
             tr_m = ~va_m
             torch.manual_seed(seed + f * 97)
-            m = ZeroOverheadLoop1Probe(hidden_dim=hidden_dim).to(dev)
+            m = ZeroOverheadLoop1Probe(hidden_dim=hidden_dim, bucket_keep_k=bucket_keep_k).to(dev)
             m.h_scale.fill_(float(hp_c[tr_m].std().item()) or 1.0)
             m.geo_mean.copy_(geo_c[tr_m].mean(dim=0))
             m.geo_std.copy_(geo_c[tr_m].std(dim=0, unbiased=False).clamp_min(1e-5))
@@ -342,7 +316,7 @@ def train_zero_overhead_loop1_probe(
 
     # Refit final probe on all uncontaminated calib slots
     torch.manual_seed(seed + 777)
-    probe = ZeroOverheadLoop1Probe(hidden_dim=hidden_dim).to(dev)
+    probe = ZeroOverheadLoop1Probe(hidden_dim=hidden_dim, bucket_keep_k=bucket_keep_k).to(dev)
     probe.h_scale.fill_(float(hp_c.std().item()) or 1.0)
     probe.geo_mean.copy_(geo_c.mean(dim=0))
     probe.geo_std.copy_(geo_c.std(dim=0, unbiased=False).clamp_min(1e-5))
@@ -879,7 +853,7 @@ def _model_forward_stage_b(
 
 
 class InklingTwoStageCUDAGraphController:
-    """Manages two-stage bucketed FULL CUDA graphs + Pre-Entry Brake + Draft-Prob ablation on vLLM."""
+    """Two-stage FULL CUDA graphs, compact sampling state and TTFT timing hooks."""
 
     def __init__(
         self,
@@ -908,7 +882,7 @@ class InklingTwoStageCUDAGraphController:
         self.gumbel_exact = bool(gumbel_exact)
 
         self.enable_shedding = mode in ("mid_loop_shedding_only", "two_stage_full", "draft_prob_trunc")
-        self.enable_brake = mode in ("pre_entry_brake_only", "two_stage_full")
+        self.enable_brake = False  # Deprecated; retained policy class is CPU-test-only.
         self.device = runner.device
         self.dtype = self.loop_model.embed_tokens.weight.dtype
         self.hidden_dim = int(self.loop_model.config.hidden_size)
@@ -920,6 +894,7 @@ class InklingTwoStageCUDAGraphController:
         self.ev_ttft: torch.cuda.Event | None = None
         self.pending_ttft_arm: bool = False
         self.parity_max_diff: float | None = None
+        self.parity_by_bucket: dict[str, float] = {}
 
         # Pre-captured CUDA graphs & static buffers
         self.stage_a_graphs: dict[tuple[int, int], torch.cuda.CUDAGraph] = {}
@@ -931,6 +906,8 @@ class InklingTwoStageCUDAGraphController:
         self._const_local_pos: dict[tuple[int, int], torch.Tensor] = {}
         self._const_sconv_seq_idx: dict[tuple[int, int], torch.Tensor] = {}
         self._const_sconv_qstart: dict[tuple[int, int], torch.Tensor] = {}
+        self._const_scheduled_np: dict[tuple[int, int], np.ndarray] = {}
+        self._const_drafts_np: dict[tuple[int, int], np.ndarray] = {}
 
         # Pinned D2H buffer for single 4-byte+keep_k sync between Stage A and Stage B
         max_b = max(self.capture_batch_sizes) if self.capture_batch_sizes else 1
@@ -949,6 +926,7 @@ class InklingTwoStageCUDAGraphController:
         )
         self._draft_probs_gpu = torch.ones((draft_cap_b, self.q_a - 1), dtype=torch.float32, device=self.device)
         self._pending_brake_skip: bool = False
+        self._allow_two_stage_step = False
 
         # Discover InklingSconvMetadataBuilder instances inside runner.attn_groups
         from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadataBuilder
@@ -963,6 +941,8 @@ class InklingTwoStageCUDAGraphController:
             for q in self.q_b_buckets:
                 qsl_np = np.arange(b + 1, dtype=np.int32) * q
                 self._const_qsl_np[(b, q)] = qsl_np
+                self._const_scheduled_np[(b, q)] = np.full(b, q, dtype=np.int32)
+                self._const_drafts_np[(b, q)] = np.full(b, q - 1, dtype=np.int32)
                 self._const_qsl[(b, q)] = torch.from_numpy(qsl_np).to(self.device)
                 self._const_logits_idx[(b, q)] = torch.arange(b * q, dtype=torch.int64, device=self.device)
                 self._const_local_pos[(b, q)] = torch.arange(q, dtype=torch.int32, device=self.device).repeat(b)
@@ -1013,7 +993,7 @@ class InklingTwoStageCUDAGraphController:
                 else:
                     max_d = float((out_mono - out_b0).abs().max().item())
                 self.parity_max_diff = max_d
-                assert max_d < 1e-2, f"Two-stage split numerical mismatch: max_abs_diff={max_d}"
+                assert max_d == 0.0, f"Two-stage split numerical mismatch: max_abs_diff={max_d}"
 
         # Allocate persistent Stage-A output buffers & Stage-B input/output buffers sized for `_max_t`
         self._s_dests = int(pd0.shape[0])
@@ -1113,7 +1093,11 @@ class InklingTwoStageCUDAGraphController:
                 runner.input_buffers.is_padding.fill_(True)
                 is_pad_b = runner.input_buffers.is_padding[:t_b]
                 # Fast path: q_B == q_A reads directly from `_carry_*` (ZERO extra copy!)
-                use_carry_direct = (q_b == self.q_a)
+                use_carry_direct = (b == 1 or q_b == self.q_a)
+                if b == 1:
+                    for bldr in self._sconv_builders:
+                        assert bool((bldr.seq_idx_buffer[:t_b] == 0).all().item())
+                        assert bool((bldr.query_start_buffer[:t_b] == 0).all().item())
 
                 def _run_stage_b(
                     t_b=t_b, attn_md_b=attn_md_b, slot_map_b=slot_map_b,
@@ -1154,6 +1138,38 @@ class InklingTwoStageCUDAGraphController:
                     with torch.cuda.graph(g_b, pool=graph_pool):
                         _run_stage_b()
                     self.stage_b_graphs[(b, q_b)] = g_b
+                    if verify_parity and b == 1:
+                        # Exercise every direct prefix binding against independently
+                        # packed eager inputs, with the same shape and metadata. This
+                        # catches kernels that mishandle strided bank/destination views.
+                        # Padding makes KV/sconv writes inert in this startup fixture.
+                        runner.input_buffers.query_start_loc[:2].copy_(self._const_qsl[(1, self.q_a)])
+                        runner.input_buffers.seq_lens[:1].fill_(self.q_a)
+                        self.stage_a_graphs[(b, self.q_a)].replay()
+                        runner.input_buffers.query_start_loc[:2].copy_(self._const_qsl[(1, q_b)])
+                        runner.input_buffers.seq_lens[:1].fill_(q_b)
+                        with set_forward_context(
+                            attn_md_b, runner.vllm_config, num_tokens=t_b,
+                            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                            slot_mapping=slot_map_b, is_padding=is_pad_b,
+                        ):
+                            ref = _model_forward_stage_b(
+                                self.loop_model, runner.input_buffers.positions[:t_b],
+                                self._carry_stack_0[:t_b].clone(),
+                                self._carry_prelude_partial[:t_b].clone(),
+                                self._carry_prelude_dests[:, :t_b].contiguous().clone(),
+                                self._carry_bank[:, :t_b].contiguous().clone(),
+                                [x[:t_b].clone() for x in self._carry_aux_a],
+                            )
+                        expected = (ref[0] if self._has_aux else ref).clone()
+                        expected_aux = [x.clone() for x in ref[1]] if self._has_aux else []
+                        g_b.replay()
+                        diff = float((expected - self._out_hidden[:t_b]).abs().max().item())
+                        for x, y in zip(expected_aux, self._out_aux):
+                            diff = max(diff, float((x - y[:t_b]).abs().max().item()))
+                        self.parity_by_bucket[f"{b},{q_b}"] = diff
+                        self.parity_max_diff = max(self.parity_max_diff or 0.0, diff)
+                        assert diff == 0.0, f"Stage-B bucket ({b},{q_b}) mismatch: {diff}"
 
         torch.cuda.synchronize()
 
@@ -1169,6 +1185,15 @@ class InklingTwoStageCUDAGraphController:
         t_a = b * self.q_a
         t_b = b * q_b
         q_drop = self.q_a - q_b
+
+        if b == 1:
+            # All token axes are prefixes; graphs bind directly to carry storage.
+            # Leading bank/destination axes retain their original strides, which
+            # Stage B already supports. No activation or token-layout copies.
+            assert keep_k_cpu == [q_b - 1], "B=1 requires an exact (unpadded) bucket"
+            runner.input_buffers.seq_lens[:1].sub_(q_drop)
+            runner.input_buffers.query_start_loc[:2].copy_(self._const_qsl[(1, q_b)])
+            return self._replace_compact_metadata(orig_ib, b, q_b, q_drop)
 
         # 1. Slice Stage-A carry buffers contiguously into Stage-B input buffers
         self._sb_stack_0[:t_b].copy_(self._carry_stack_0[:t_a].view(b, self.q_a, self.hidden_dim)[:, :q_b, :].reshape(t_b, self.hidden_dim))
@@ -1208,17 +1233,22 @@ class InklingTwoStageCUDAGraphController:
             bldr.seq_idx_buffer[:t_b].copy_(seq_idx_c)
             bldr.query_start_buffer[:t_b].copy_(qstart_c)
 
-        # 3. Construct mutually consistent compact `InputBatch` for sampling, post_update & DSpark propose
+        return self._replace_compact_metadata(orig_ib, b, q_b, q_drop)
+
+    def _replace_compact_metadata(self, orig_ib: Any, b: int, q_b: int, q_drop: int) -> Any:
+        """CPU metadata and views only; GPU rollback is q_drop + rejected = q_A - sampled."""
+        runner = self.runner
+        t_b = b * q_b
         qsl_np = self._const_qsl_np[(b, q_b)]
         seq_lens_cpu_ub = (orig_ib.seq_lens_cpu_upper_bound[:b] - q_drop).clamp_min(1)
         n_draft_b = b * (q_b - 1)
         return dataclasses.replace(
             orig_ib,
-            num_scheduled_tokens=np.full(b, q_b, dtype=np.int32),
+            num_scheduled_tokens=self._const_scheduled_np[(b, q_b)],
             num_tokens=t_b,
             num_tokens_after_padding=t_b,
             num_draft_tokens=n_draft_b,
-            num_draft_tokens_per_req=np.full(b, q_b - 1, dtype=np.int32) if q_b > 1 else None,
+            num_draft_tokens_per_req=self._const_drafts_np[(b, q_b)] if q_b > 1 else None,
             query_start_loc=runner.input_buffers.query_start_loc[: b + 1],
             query_start_loc_np=qsl_np,
             seq_lens=runner.input_buffers.seq_lens[:b],
@@ -1229,7 +1259,8 @@ class InklingTwoStageCUDAGraphController:
             logits_indices=self._const_logits_idx[(b, q_b)],
             cu_num_logits=runner.input_buffers.query_start_loc[: b + 1],
             cu_num_logits_np=qsl_np,
-            expanded_idx_mapping=orig_ib.idx_mapping[:b].repeat_interleave(q_b),
+            expanded_idx_mapping=(orig_ib.expanded_idx_mapping[:q_b] if b == 1
+                                  else orig_ib.idx_mapping[:b].repeat_interleave(q_b)),
             expanded_local_pos=self._const_local_pos[(b, q_b)],
             max_query_len=q_b,
         )
@@ -1276,46 +1307,23 @@ class InklingTwoStageCUDAGraphController:
             cg_mgr = runner.cudagraph_manager
             orig_run_fullgraph = cg_mgr.run_fullgraph
 
-            def _two_stage_run_fullgraph(self_cg, desc):
-                key = (int(desc.num_reqs or 0), int(desc.uniform_token_count or 0))
-                if key in ctrl.stage_a_graphs:
-                    b, q_a = key
-                    # Stage A: Prelude + Loop 1 + in-graph Coda-Bypass probe!
-                    ctrl.stage_a_graphs[key].replay()
-                    # Single tiny pinned D2H sync of `[q_B, keep_k[0..B-1]]` (~20 us)
-                    ctrl._sync_pack_cpu[: b + 1].copy_(ctrl._sync_pack_gpu[: b + 1], non_blocking=False)
-                    q_b = int(ctrl._sync_pack_cpu[0].item())
-                    if q_b not in ctrl.q_b_buckets:
-                        q_b = next((q for q in ctrl.q_b_buckets if q >= q_b), q_a)
-                    keep_k_list = [int(ctrl._sync_pack_cpu[1 + r].item()) for r in range(b)]
-                    ctrl.bucket_counts[q_b] = ctrl.bucket_counts.get(q_b, 0) + 1
-                    ctrl.shed_steps_total += 1
-                    ctrl._pending_shed_info = (b, q_b, keep_k_list)
-
-                    if q_b == q_a:
-                        # Fast path: ZERO copy, ZERO metadata update!
-                        ctrl.stage_b_graphs[(b, q_a)].replay()
-                    else:
-                        # Stage B compact replay happens in `_wrapped_execute_model` right after
-                        # slicing `input_batch` cleanly (we return sentinel here so `_wrapped_execute_model`
-                        # builds `input_batch_B` once and replays `stage_b_graphs[(b, q_b)]`!).
-                        return "__DEFER_STAGE_B__"
-
-                    t_a = b * q_a
-                    if ctrl._has_aux:
-                        return ctrl._out_hidden[:t_a], [ax[:t_a] for ax in ctrl._out_aux]
-                    return ctrl._out_hidden[:t_a]
-                ctrl._pending_shed_info = None
-                return orig_run_fullgraph(desc)
-
-            cg_mgr.run_fullgraph = types.MethodType(_two_stage_run_fullgraph, cg_mgr)
-
             # Intercept `execute_model` right after `orig_execute_model` to complete deferred Stage B
             # and substitute compact `input_batch_B`, `hidden_states_B`, `aux_hidden_states_B` into `execute_model_state`!
             orig_exec = runner.execute_model
 
             def _wrapped_exec(scheduler_output, *args, **kwargs):
                 ctrl._pending_shed_info = None
+                # FULL graph descriptors with a uniform query count are decode-only
+                # in vLLM. Also reject mixed prefill/decode at the scheduler boundary,
+                # before Stage A can touch carry/KV state.
+                scheduled = scheduler_output.num_scheduled_tokens
+                drafts = scheduler_output.scheduled_spec_decode_tokens
+                ctrl._allow_two_stage_step = (
+                    not scheduler_output.scheduled_new_reqs
+                    and bool(scheduled)
+                    and all(n == ctrl.q_a and len(drafts.get(rid, ())) == ctrl.q_a - 1
+                            for rid, n in scheduled.items())
+                )
                 out = orig_exec(scheduler_output, *args, **kwargs)
                 st = getattr(runner, "execute_model_state", None)
                 if st is not None:
@@ -1323,6 +1331,8 @@ class InklingTwoStageCUDAGraphController:
                     if ctrl._pending_shed_info is not None:
                         b, q_b, keep_k_list = ctrl._pending_shed_info
                         ctrl._pending_shed_info = None
+                        if st.input_batch.has_prefill:
+                            raise RuntimeError("Mixed prefill/decode reached a decode-only Stage-A graph")
                         if q_b < ctrl.q_a and not st.input_batch.has_prefill and st.input_batch.num_reqs == b:
                             compact_ib = ctrl._build_compact_input_batch(st.input_batch, b, q_b, keep_k_list)
                             ctrl.stage_b_graphs[(b, q_b)].replay()
@@ -1346,7 +1356,7 @@ class InklingTwoStageCUDAGraphController:
             # after `orig_exec` populates `runner.execute_model_state`!
             def _two_stage_run_fullgraph_clean(self_cg, desc):
                 key = (int(desc.num_reqs or 0), int(desc.uniform_token_count or 0))
-                if key in ctrl.stage_a_graphs:
+                if key in ctrl.stage_a_graphs and ctrl._allow_two_stage_step:
                     b, q_a = key
                     ctrl.stage_a_graphs[key].replay()
                     ctrl._sync_pack_cpu[: b + 1].copy_(ctrl._sync_pack_gpu[: b + 1], non_blocking=False)
@@ -1371,60 +1381,13 @@ class InklingTwoStageCUDAGraphController:
             cg_mgr.run_fullgraph = types.MethodType(_two_stage_run_fullgraph_clean, cg_mgr)
             runner.execute_model = _wrapped_exec
 
-        # 3. Single-pass TTFT CUDA-Event + Stage-1 Pre-Entry Brake inside `sample` & `sample_tokens`
-        orig_sample = runner.sample
+        # Single-pass TTFT event. No sampling/logit hooks on timed paths.
         orig_sample_tokens = runner.sample_tokens
-
-        def _wrapped_sample(hidden_states, input_batch, grammar_output):
-            # If Pre-Entry Brake is active, grab exact post-Coda logits computed inside `sample`
-            # with ZERO extra lm_head GEMM!
-            captured_logits: list[torch.Tensor] = []
-            orig_csl = runner.model_state.compute_sample_logits
-            if ctrl.enable_brake and ctrl.brake is not None and input_batch.num_reqs == 1:
-                def _tap_logits(shs):
-                    lg = orig_csl(shs)
-                    captured_logits.append(lg)
-                    return lg
-                runner.model_state.compute_sample_logits = _tap_logits
-            try:
-                res = orig_sample(hidden_states, input_batch, grammar_output)
-            finally:
-                runner.model_state.compute_sample_logits = orig_csl
-
-            if ctrl.enable_brake and ctrl.brake is not None and input_batch.num_reqs == 1 and captured_logits:
-                sampler_output, num_sampled, num_rejected = res
-                n_draft = int(getattr(input_batch, "num_draft_tokens", 0))
-                is_prefill = bool(input_batch.has_prefill)
-                lg_mat = captured_logits[0]
-                if is_prefill:
-                    row_idx = int(lg_mat.shape[0]) - 1
-                    acc_len = None
-                elif n_draft > 0:
-                    ns = int(num_sampled[0].item()) if num_sampled is not None else 1
-                    acc_len = max(0, ns - 1)
-                    row_idx = min(acc_len, int(lg_mat.shape[0]) - 1)
-                else:
-                    # Previous step was braked (AR k=0) -> anchor row is 0
-                    row_idx = 0
-                    acc_len = None
-                rid = str(input_batch.req_ids[0])
-                ctrl._pending_brake_skip = ctrl.brake.update_and_decide_skip(
-                    rid, lg_mat[row_idx], accepted_len=acc_len, is_prefill=is_prefill
-                )
-            else:
-                ctrl._pending_brake_skip = False
-            return res
 
         def _wrapped_sample_tokens(grammar_output):
             st = getattr(runner, "execute_model_state", None)
             is_prefill_step = bool(st is not None and st.input_batch.has_prefill)
-            # Apply Stage-1 Pre-Entry Brake: if previous step's brake decided to skip DSpark,
-            #Wait: we decide brake INSIDE `self.sample()` which runs INSIDE `orig_sample_tokens`,
-            # BEFORE `self.speculator.propose(..., num_speculative_tokens=num_spec_tokens)`!
-            # So we intercept `speculator.propose` & `draft_tokens_handler.set_draft_tokens` when
-            # `ctrl._pending_brake_skip` is True!
             out = orig_sample_tokens(grammar_output)
-            # §17.5 Single-pass CUDA Event TTFT: record non-blocking event at end of first prefill step
             if ctrl.pending_ttft_arm and is_prefill_step:
                 ev = torch.cuda.Event(enable_timing=True)
                 ev.record()
@@ -1432,29 +1395,7 @@ class InklingTwoStageCUDAGraphController:
                 ctrl.pending_ttft_arm = False
             return out
 
-        runner.sample = _wrapped_sample
         runner.sample_tokens = _wrapped_sample_tokens
-
-        if self.enable_brake and runner.speculator is not None:
-            orig_propose = runner.speculator.propose
-            orig_set_drafts = runner.draft_tokens_handler.set_draft_tokens
-
-            def _braked_propose(self_sp, *args, **kwargs):
-                if ctrl._pending_brake_skip:
-                    kwargs["num_speculative_tokens"] = 0
-                    out_dt = orig_propose(*args, **kwargs)
-                    out_dt.fill_(-1)
-                    return out_dt
-                return orig_propose(*args, **kwargs)
-
-            def _braked_set_drafts(self_dh, input_batch, draft_tokens):
-                if ctrl._pending_brake_skip:
-                    # Tell synchronous scheduler: 0 draft tokens for next step -> native 8.87ms AR!
-                    return orig_set_drafts(input_batch, draft_tokens[:, :0])
-                return orig_set_drafts(input_batch, draft_tokens)
-
-            runner.speculator.propose = types.MethodType(_braked_propose, runner.speculator)
-            runner.draft_tokens_handler.set_draft_tokens = types.MethodType(_braked_set_drafts, runner.draft_tokens_handler)
 
 
 # ---------------------------------------------------------------------------
@@ -1479,7 +1420,7 @@ def _run_single_mode_worker(
     p0b = cfg["phase2_p0b"]
     seed = int(cfg.get("seed", DEFAULT_BOOTSTRAP_SEED))
     max_new_tokens = int(p0b.get("max_new_tokens", 128))
-    max_model_len = int(cfg.get("max_model_len", 2048))
+    max_model_len = int(cfg.get("max_model_len", 4608))
     temperature = float(p0b.get("temperature", 0.0))
     batch_sizes = tuple(int(b) for b in p0b.get("batch_sizes", [1]))
     batch_repeats = int(p0b.get("batch_repeats", 3))
@@ -1510,22 +1451,23 @@ def _run_single_mode_worker(
     k_draft = 0 if is_ar else (4 if is_k4 else 7)
     q_a = 1 + k_draft
 
-    # Build speculative_config so vLLM natively captures FULL decode graphs for BOTH q=1 AND q=1+k!
-    # Crucially, max_num_seqs MUST be >= the upper bound of the 0-draft range so `get_decode_cudagraph_query_lens`
-    # does NOT clip out q=1!
+    # Native E1-style speculation: no obsolete zero-draft brake range.
     spec_max_b = max(16, max_b)
-    eff_max_num_seqs = spec_max_b + 2 if not is_ar else spec_max_b
+    eff_max_num_seqs = spec_max_b
     spec_cfg: dict[str, Any] | None = None
     if not is_ar:
         spec_cfg = {
             "method": "dspark",
             "num_speculative_tokens": 7,
             "num_speculative_tokens_per_batch_size": (
-                [[1, 1, 7], [2, spec_max_b, 4], [spec_max_b + 1, eff_max_num_seqs, 0]]
+                [[1, 1, 7], [2, spec_max_b, 4]]
                 if base_mode == "two_stage_batch_aware"
-                else [[1, spec_max_b, k_draft], [spec_max_b + 1, eff_max_num_seqs, 0]]
+                else [[1, spec_max_b, k_draft]]
             ),
         }
+
+    if not is_ar and k_draft == 7 and base_mode != "two_stage_batch_aware":
+        spec_cfg.pop("num_speculative_tokens_per_batch_size", None)
 
     llm_kwargs: dict[str, Any] = dict(
         model=str(model_path),
@@ -1533,17 +1475,17 @@ def _run_single_mode_worker(
         trust_remote_code=False,
         enforce_eager=False,
         enable_prefix_caching=False,
-        enable_chunked_prefill=False,
-        async_scheduling=False,  # Synchronous scheduling so Pre-Entry Brake applies immediately!
+        enable_chunked_prefill=True,
+        async_scheduling=bool(p0b.get("async_scheduling", True)),
         max_num_seqs=eff_max_num_seqs,
         max_model_len=max_model_len,
         max_num_batched_tokens=max(8192, max_model_len * 8),
-        gpu_memory_utilization=float(cfg.get("gpu_memory_utilization", 0.72)),
+        gpu_memory_utilization=float(cfg.get("gpu_memory_utilization", 0.78)),
         limit_mm_per_prompt={"image": 0},
         seed=seed,
     )
-    if spec_cfg is not None:
-        llm_kwargs["speculative_config"] = spec_cfg
+    llm_kwargs["speculative_config"] = spec_cfg
+    llm_kwargs["compilation_config"] = {"cudagraph_capture_sizes": list(UNIFIED_CUDAGRAPH_CAPTURE_SIZES)}
 
     llm = LLM(**llm_kwargs)
     runner = extract_model_runner(llm)
@@ -1562,7 +1504,7 @@ def _run_single_mode_worker(
     if base_mode in ("mid_loop_shedding_only", "two_stage_full", "two_stage_batch_aware"):
         assert probe_ckpt_path is not None and probe_ckpt_path.exists()
         ck = torch.load(probe_ckpt_path, map_location="cpu", weights_only=False)
-        probe_obj = ZeroOverheadLoop1Probe(hidden_dim=int(ck["hidden_dim"]), draft_k=int(ck.get("draft_k", 7)))
+        probe_obj = ZeroOverheadLoop1Probe(hidden_dim=int(ck["hidden_dim"]), draft_k=int(ck.get("draft_k", 7)), bucket_keep_k=tuple(ck["state_dict"]["bucket_keep_k"].tolist()))
         probe_obj.load_state_dict(ck["state_dict"])
         probe_obj.policy_mode = mode_policy_override or str(p0b.get("probe_policy_mode", "bayes_tpot"))
         eff_cs = mode_cost_scale_override if mode_cost_scale_override is not None else p0b.get("probe_cost_scale")
@@ -1576,17 +1518,10 @@ def _run_single_mode_worker(
         if eff_tau is not None:
             probe_obj.survival_threshold.fill_(float(eff_tau))
 
-    use_brake_in_batch_aware = bool(p0b.get("enable_brake_in_batch_aware", False))
-    brake_obj: PreEntryBrakeController | None = None
-    if base_mode in ("pre_entry_brake_only", "two_stage_full") or (
-        base_mode == "two_stage_batch_aware" and use_brake_in_batch_aware
-    ):
-        assert brake_policy_path is not None and brake_policy_path.exists()
-        bpol = json.loads(brake_policy_path.read_text())
-        brake_obj = PreEntryBrakeController(
-            bpol,
-            threshold_override=p0b.get("brake_threshold_override"),
-        )
+    # Deprecated brake policy paths remain accepted by the old CLI, but no
+    # brake is constructed or installed. Phase 3 never passes a brake policy.
+    use_brake_in_batch_aware = False
+    brake_obj = None
 
     # Attach controller (captures Stage-A/B FULL CUDA Graphs & runs §17.4 parity check for shedding modes,
     # and wires single-pass CUDA-event TTFT timer for ALL modes including AR & DSpark baselines!)

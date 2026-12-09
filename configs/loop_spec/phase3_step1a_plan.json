@@ -1,0 +1,21 @@
+{
+  "plan": [
+    {
+      "phase": "setup",
+      "of": 1
+    },
+    {
+      "phase": "train_probe",
+      "of": 1
+    },
+    {
+      "phase": "eval_modes",
+      "of": 8,
+      "unit": "modes"
+    },
+    {
+      "phase": "summarize",
+      "of": 1
+    }
+  ]
+}

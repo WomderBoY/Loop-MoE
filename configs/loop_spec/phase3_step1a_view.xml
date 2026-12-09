@@ -1,0 +1,27 @@
+<signal name="ar_eos_ms" label="Native AR, natural EOS" unit="ms/tok" digits="3" better="lower" />
+<signal name="dspark_k7_eos_ms" label="DSpark k=7, natural EOS" unit="ms/tok" digits="3" better="lower" />
+<signal name="dspark_k4_eos_ms" label="DSpark k=4, natural EOS" unit="ms/tok" digits="3" better="lower" />
+<signal name="fine7_eos_ms" label="Fine seven buckets, natural EOS" unit="ms/tok" digits="3" better="lower" />
+<signal name="fine7_gain_vs_k7_pct" label="Fine7 throughput gain vs k=7" unit="%" digits="2" better="higher" />
+<signal name="fine7_gain_vs_k4_pct" label="Fine7 throughput gain vs k=4" unit="%" digits="2" better="higher" />
+<signal name="parity_ours_vs_k7_eos" label="Ours vs k=7, EOS" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_k7_vs_ar_eos" label="k=7 vs AR, EOS" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_ours_vs_ar_eos" label="Ours vs AR, EOS" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_ours_vs_k7_fixed" label="Ours vs k=7, fixed length" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_k7_vs_ar_fixed" label="k=7 vs AR, fixed length" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_ours_vs_k7_gumbel_eos" label="Gumbel ours vs k=7, EOS" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_k7_vs_ar_gumbel_eos" label="Gumbel k=7 vs AR, EOS" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_ours_vs_k7_gumbel_fixed" label="Gumbel ours vs k=7, fixed" scale="100" unit="%" digits="2" better="higher" />
+<signal name="parity_k7_vs_ar_gumbel_fixed" label="Gumbel k=7 vs AR, fixed" scale="100" unit="%" digits="2" better="higher" />
+<signal name="gumbel_parity_ours_vs_k7" label="Gumbel minimum parity, both stops" scale="100" unit="%" digits="2" better="higher" />
+<signal name="ctx4096_gain_vs_k7_pct" label="L=4096 throughput gain vs k=7" unit="%" digits="2" better="higher" />
+<signal name="ctx4096_parity_ours_vs_k7" label="L=4096 ours vs k=7 parity" scale="100" unit="%" digits="2" better="higher" />
+<signal name="divergence_count" label="Divergent request comparisons vs AR" digits="0" better="lower" />
+<signal name="probe_clean_auroc" label="Held-out clean probe AUROC" digits="3" better="higher" />
+<signal name="worker_decode_ms_per_tok" label="Current mode EOS decode" unit="ms/tok" digits="3" better="lower" />
+<view headline="fine7_gain_vs_k7_pct worker_decode_ms_per_tok">
+  <stats of="fine7_eos_ms dspark_k7_eos_ms dspark_k4_eos_ms ar_eos_ms fine7_gain_vs_k7_pct fine7_gain_vs_k4_pct" />
+  <stats of="parity_ours_vs_k7_eos parity_k7_vs_ar_eos parity_ours_vs_ar_eos parity_ours_vs_k7_fixed parity_k7_vs_ar_fixed gumbel_parity_ours_vs_k7 divergence_count" />
+  <stats of="ctx4096_gain_vs_k7_pct ctx4096_parity_ours_vs_k7 probe_clean_auroc" />
+  <chart phase="eval_modes" title="Single-pass CUDA Event decode across modes" y="worker_decode_ms_per_tok" ghost="false" />
+</view>
