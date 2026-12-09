@@ -1,0 +1,68 @@
+{
+  "idea": "loop_moe_spec",
+  "stage": "phase3_ifm_cudagraph",
+  "model": "ifm_ouro",
+  "local_dir": "IFM__LoopedLM-P1-moe-ouro-500b",
+  "assets": [
+    "ifm_ouro"
+  ],
+  "need_xllm": true,
+  "seed": 20261205,
+  "min_vram_mib": 28000,
+  "gpu_wait_for_sibling_sec": 3600,
+  "max_model_len": 2048,
+  "gpu_memory_utilization": 0.72,
+  "verification_early_exit": false,
+  "node_buckets": [1, 2, 4, 8, 12, 16],
+  "prompts": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "prompts_path": "archive/moe-scheduling/configs/prompts_expanded.jsonl",
+  "h1": {
+    "layers": [0, 7, 14, 21, 27],
+    "tokens": [1, 2, 4, 8, 16],
+    "union_grid": [2, 4, 6, 8, 12, 16, 20, 25],
+    "warmup": 8,
+    "repeats": 25,
+    "flush_mib": 256
+  },
+  "head": {
+    "width": 512,
+    "heads": 8,
+    "depth": 2,
+    "horizon": 4,
+    "gate_width": 256,
+    "shallow_depth": 0,
+    "context_window": 32,
+    "train_window": 16,
+    "epochs": 3,
+    "learning_rate": 0.0001,
+    "gate_epochs": 3,
+    "gate_learning_rate": 0.001
+  },
+  "replay": {
+    "cap": 12,
+    "positions_per_request": 8,
+    "stride": 4,
+    "root_width": 2,
+    "probability_threshold": 0.5,
+    "generation_threshold": 0.1
+  },
+  "phase3_ifm_cg": {
+    "static_kv_max_len": 1024,
+    "draft_head_checkpoint": null,
+    "primary_draft_k": 7,
+    "eval_draft_k_list": [7],
+    "cut_loops": [1],
+    "q_b_buckets_k7": [1, 2, 3, 4, 6, 8],
+    "calib_per_domain": 12,
+    "eval_per_domain": 12,
+    "max_new_tokens": 64,
+    "warmup_prompts": 2,
+    "probe_epochs": 30,
+    "calib_repeats": 20,
+    "cost_scale_grid": [0.85, 1.0, 1.25],
+    "wf_shed_tau": 0.20,
+    "ngram_max_n": 5,
+    "ngram_min_n": 2,
+    "gumbel_temperature": 0.6
+  }
+}

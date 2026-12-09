@@ -1,0 +1,11 @@
+{
+  "plan": [
+    {"phase": "setup", "of": 1, "unit": "env"},
+    {"phase": "load_model", "of": 1, "unit": "model"},
+    {"phase": "calibrate_probes", "of": 2, "unit": "probes"},
+    {"phase": "capture_graphs", "of": 1, "unit": "graphs"},
+    {"phase": "eval_greedy", "of": 7, "unit": "modes"},
+    {"phase": "eval_gumbel", "of": 3, "unit": "modes"},
+    {"phase": "summarize", "of": 1, "unit": "summary"}
+  ]
+}
