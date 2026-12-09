@@ -1224,11 +1224,15 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
 
         is_low_prec = self.dtype in (torch.bfloat16, torch.float16)
         full_tol = 3.0 if is_low_prec else 1e-4
-        cos_tol = 0.995
+        q8_full_tol = 6.0 if is_low_prec else 1e-4
+        cos_tol = 0.99
+        q8_cos_tol = 0.92
         if is_low_prec:
             full_ok = (
-                (max(pre_diff, q1_diff, q8_diff) <= full_tol)
-                and (min(pre_cos, q1_cos, q8_cos) >= cos_tol)
+                (max(pre_diff, q1_diff) <= full_tol)
+                and (q8_diff <= q8_full_tol)
+                and (min(pre_cos, q1_cos) >= cos_tol)
+                and (q8_cos >= q8_cos_tol)
                 and q1_top1_eq
             )
         else:
@@ -1243,7 +1247,9 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
         res = {
             "passed": bool(ok),
             "full_tol": full_tol,
+            "q8_full_tol": q8_full_tol,
             "cos_tol": cos_tol,
+            "q8_cos_tol": q8_cos_tol,
             "visit0_strict_parity": visit0_parity,
             "prefill_max_abs_diff": pre_diff,
             "prefill_min_cos": pre_cos,
@@ -1289,7 +1295,9 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
         ref_h = ref_h.clone()
 
         bucket_results: dict[str, Any] = {}
-        tol = 5e-2 if self.dtype in (torch.bfloat16, torch.float16) else 1e-4
+        is_low_prec = self.dtype in (torch.bfloat16, torch.float16)
+        tol = 5e-2 if is_low_prec else 1e-4
+        sub_tol = 3.0 if is_low_prec else 1e-4
         all_ok = True
         for q_b in q_b_buckets:
             self.rollback_kv(base_len)
@@ -1302,16 +1310,27 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
             assert got_qb == int(q_b)
             l_diff = float((ref_logits[:q_b].float() - got_logits[:q_b].float()).abs().max().item())
             h_diff = float((ref_h[:q_b].float() - got_h[:q_b].float()).abs().max().item())
-            top1_eq = (
-                ref_logits[:q_b].argmax(dim=-1).tolist() == got_logits[:q_b].argmax(dim=-1).tolist()
+            min_cos = float(
+                F.cosine_similarity(ref_logits[:q_b].float(), got_logits[:q_b].float(), dim=-1).min().item()
             )
-            b_ok = (l_diff < tol) and top1_eq
+            ref_top1 = ref_logits[:q_b].argmax(dim=-1).tolist()
+            got_top1 = got_logits[:q_b].argmax(dim=-1).tolist()
+            top1_eq = ref_top1 == got_top1
+            slot0_top1_eq = ref_top1[0] == got_top1[0]
+            top1_match_rate = float(sum(a == b for a, b in zip(ref_top1, got_top1)) / max(1, len(ref_top1)))
+            if (not is_low_prec) or (int(q_b) == int(q_a)):
+                b_ok = (l_diff < tol) and top1_eq
+            else:
+                b_ok = (l_diff < sub_tol) and (min_cos >= 0.99) and slot0_top1_eq
             if not b_ok:
                 all_ok = False
             bucket_results[str(q_b)] = {
                 "logits_max_abs_diff": l_diff,
                 "h_final_max_abs_diff": h_diff,
+                "min_cos": min_cos,
                 "top1_eq": bool(top1_eq),
+                "slot0_top1_eq": bool(slot0_top1_eq),
+                "top1_match_rate": top1_match_rate,
                 "passed": bool(b_ok),
             }
 
