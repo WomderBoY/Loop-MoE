@@ -44,6 +44,7 @@ def parser():
             "phase1_inkling_e8",
             "phase1_ifm",
             "phase2_ifm",
+            "phase3_ifm_draft_head",
         ],
     )
     p.add_argument("--model-dir", default="models")
@@ -207,6 +208,18 @@ def main(argv=None):
             if not args.xllm_loop_dir:
                 raise ValueError("phase2_ifm requires --xllm-loop-dir")
             run_phase2_ifm(
+                cfg,
+                Path(args.model_dir) / cfg["local_dir"],
+                Path(args.xllm_loop_dir),
+                out,
+            )
+            return
+        if stage == "phase3_ifm_draft_head":
+            from .phase3.ifm_draft_head import run_phase3_ifm_draft_head
+
+            if not args.xllm_loop_dir:
+                raise ValueError("phase3_ifm_draft_head requires --xllm-loop-dir")
+            run_phase3_ifm_draft_head(
                 cfg,
                 Path(args.model_dir) / cfg["local_dir"],
                 Path(args.xllm_loop_dir),
