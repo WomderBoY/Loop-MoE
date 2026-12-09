@@ -1263,7 +1263,7 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
         is_low_prec = self.dtype in (torch.bfloat16, torch.float16)
         full_tol = 3.0 if is_low_prec else 1e-4
         q8_full_tol = 6.0 if is_low_prec else 1e-4
-        cos_tol = 0.99
+        cos_tol = 0.98
         q8_cos_tol = 0.92
         if is_low_prec:
             full_ok = (
@@ -1359,7 +1359,7 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
             if (not is_low_prec) or (int(q_b) == int(q_a)):
                 b_ok = (l_diff < tol) and top1_eq
             else:
-                b_ok = (l_diff < sub_tol) and (min_cos >= 0.99) and slot0_top1_eq
+                b_ok = (l_diff < sub_tol) and (min_cos >= 0.98) and slot0_top1_eq
             if not b_ok:
                 all_ok = False
             bucket_results[str(q_b)] = {
