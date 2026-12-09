@@ -92,3 +92,28 @@ IFM 环境优先复用 A800 已有的相同 Torch/Python 文件，并通过 chec
 - 不启动正式 benchmark 或新训练；模型级集成和三种算法的 MoE 移植仍是后续实验工作，不能把“文件与环境已就绪”写成“所有基线已验证可运行”。
 
 实际完成状态、文件统计和迁移后的检查结果见 `migration/verification.json`。
+
+## 5. 迁移验收结果
+
+迁移已完成，正式对比和训练均未启动。
+
+- **文件**：71 个选定文件、55,651,709,566 bytes（约 55.65 GB），大小与 SHA256 全部通过；包含三套模型、MTP、必要头/探针、数据及 Python 头文件包。各 safetensors 索引和数据偏移检查通过。该统计不包含 Python 环境与 Git 源码大小。
+- **环境**：IFM 的 159 个、Inkling 的 205 个已安装 distribution 版本均与源机对应 freeze 匹配；关键模块在目标目录导入成功。
+- **A800 基础运行**：两个环境均通过 BF16 matmul 与 SM80 Triton JIT 检查。
+- **模型加载**：Inkling AR 与官方 DSpark 各 1 条 prompt、最多 4 token 的 eager 检查通过，输出 token 相同；IFM Ouro/Huginn 各通过原生 eager 的 1 token 检查。这些仅验证迁移后的加载与基本执行，不证明完整 CUDA Graph/裁剪/采样正确性或正式加速比。
+- **源码**：三种方法、三个最新实验分支与 xllm-loop 的 commit 均核对通过。
+- **清理**：已撤销源机临时只读 rsync 授权，删除目标机临时私钥及源机临时恢复环境。原有仓库与环境未覆盖。
+
+留存在 Git 中的验收资料：[完整验收结果](assets/a800-migration-2026-12-10/verification.json)、[资产哈希清单](assets/a800-migration-2026-12-10/asset-manifest.json)、[短检查结果](assets/a800-migration-2026-12-10/smoke-checks.json)。原始检查日志留在 A800 的 `migration/`。
+
+加载路径与环境变量：
+
+```bash
+ssh pku_A800
+source ~/loop-compare-a800/repo/scripts/a800_compare_env.sh
+# 按目标模型选择一个；只配置环境，不启动实验
+use_ifm_compare_env
+# 或 use_inkling_compare_env
+```
+
+后续真正执行本方案时，仍需完成三种方法的 MoE 适配、相应 LoopAhead 草稿头训练、A800 成本重新标定和 §1 中尚未通过的生成正确性排查。本次没有用迁移检查替代这些实验。

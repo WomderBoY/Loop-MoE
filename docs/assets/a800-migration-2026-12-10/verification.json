@@ -1,0 +1,98 @@
+{
+  "passed": true,
+  "root": "/data/home/wangbangyuan/loop-compare-a800",
+  "started_unix": 1796835787.88066,
+  "files": {
+    "count": 71,
+    "bytes": 55651709566,
+    "sha256_match": true
+  },
+  "models": {
+    "IFM__LoopedLM-P1-moe-ouro-500b": [
+      {
+        "file": "model-00001-of-00004.safetensors",
+        "tensor_count": 86,
+        "bytes": 5359423424
+      },
+      {
+        "file": "model-00002-of-00004.safetensors",
+        "tensor_count": 91,
+        "bytes": 5336697312
+      },
+      {
+        "file": "model-00003-of-00004.safetensors",
+        "tensor_count": 91,
+        "bytes": 5336697248
+      },
+      {
+        "file": "model-00004-of-00004.safetensors",
+        "tensor_count": 15,
+        "bytes": 1528991264
+      }
+    ],
+    "IFM__LoopedLM-P1-moe-huginn-500b": [
+      {
+        "file": "model-00001-of-00004.safetensors",
+        "tensor_count": 89,
+        "bytes": 5364148456
+      },
+      {
+        "file": "model-00002-of-00004.safetensors",
+        "tensor_count": 91,
+        "bytes": 5336697312
+      },
+      {
+        "file": "model-00003-of-00004.safetensors",
+        "tensor_count": 91,
+        "bytes": 5336697248
+      },
+      {
+        "file": "model-00004-of-00004.safetensors",
+        "tensor_count": 15,
+        "bytes": 1528991264
+      }
+    ],
+    "thinkingmachines__Inkling-2-Mini": [
+      {
+        "file": "model-00001-of-00001.safetensors",
+        "tensor_count": 1244,
+        "bytes": 19526019168
+      },
+      {
+        "file": "mtp.safetensors",
+        "tensor_count": 54,
+        "bytes": 635801416
+      }
+    ]
+  },
+  "commits": {
+    "upstream/wavefront": "434520932897fcc1e26898891c7e2feaa6ab099f",
+    "upstream/loopspec": "41aa710ed7c9ce908cffa03597be5d1df19d7b56",
+    "upstream/loopahead": "562719e77e944e9e3df2365a98dcd54c3b8cf51c",
+    "code/ifm-ouro": "eec6c7ad24e955c191bb8a9b48de3a98de4e7727",
+    "code/ifm-huginn": "142558e3454129b69a3abdfbf9a2f5c9a2bf7ea8",
+    "code/inkling": "b09303de6bf89064e8cd8d03cf0e74c0f5dc8d42",
+    "xllm-loop": "755c7b3a91081fe0f83500eabd53bd2490b8b745"
+  },
+  "environments": {
+    "ifm": {
+      "python": "3.11.18",
+      "prefix": "/data/home/wangbangyuan/loop-compare-a800/envs/ifm",
+      "torch": "2.13.0+cu130",
+      "cuda_build": "13.0",
+      "triton": "3.7.1",
+      "transformers": "5.15.0"
+    },
+    "inkling": {
+      "python": "3.12.3",
+      "prefix": "/data/home/wangbangyuan/loop-compare-a800/envs/inkling",
+      "torch": "2.14.0+cu130",
+      "cuda_build": "13.0",
+      "triton": "3.8.0",
+      "transformers": "5.24.1",
+      "vllm": "0.35.0rc1.dev55+g7cc0ac013",
+      "min_capability": 80
+    }
+  },
+  "finished_unix": 1796835840.6838205
+}
