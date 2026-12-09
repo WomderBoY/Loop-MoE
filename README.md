@@ -6,7 +6,8 @@
 
 | 文档 | 内容 |
 | --- | --- |
-| [自投机观察与实验设计](docs/moe-loop-spec-observations-and-experiments-2026-12-05.md) | Looped MoE 自投机解码实验设计、Phase 1 实测复盘、代码审计与 Phase 2 聚焦路线 |
+| [阶段总结、Phase 2 隐患审计与 Phase 3 计划](docs/moe-loop-spec-phase2-audit-and-phase3-plan-2026-12-09.md) | **当前主文档**：Phase 1–2 结论精简盘点、四大隐患与代码审计（IFM 草稿开销、DSpark/AR 基线对齐、`B>=2` 静态退化与木桶效应）及 Phase 3 前两步攻坚方案 |
+| [自投机观察与实验设计（Phase 1 归档）](docs/moe-loop-spec-observations-and-experiments-2026-12-05.md) | Looped MoE 自投机解码原始实验设计（E1–E8）、Phase 1 实测复盘、代码审计红线（§17）与 Phase 2 初始路线 |
 | [研究笔记](docs/research-note.md) | 当前判断、相关工作和下一轮实验 |
 | [扩样结果与生成质量](docs/expanded-results-2026-11-20.md) | 新旧对比、全部预算结果、消融和检查点质量 |
 | [驻留方法设计](docs/loop-aware-expert-residency.md) · [开发集回放](docs/residency-pilot-2026-11-18.md) | 方法定义和旧试跑证据 |
