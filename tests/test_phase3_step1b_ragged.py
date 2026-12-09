@@ -24,6 +24,7 @@ from loop_spec.phase3.ragged_engine import (
     RAGGED_TOKEN_BUCKETS, MarginalRaggedProbe, RaggedTwoStageController,
     fit_marginal_cost, make_ragged_layout, exact_bucket_costs, select_ragged_keep_vector,
     populate_diverse_stage_b,
+    _stable_survival_ranks,
 )
 from loop_spec.phase3.inkling_step1_ragged import (
     MODES, PHASES, balanced_eval_prompts, ragged_llm_kwargs,
@@ -320,6 +321,42 @@ class MetadataTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_no_host_scalar_dynamic_index_or_sort_in_any_captured_policy(self):
+        from torch.utils._python_dispatch import TorchDispatchMode
+        class CaptureOperationGuard(TorchDispatchMode):
+            def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                name = str(func)
+                forbidden = ("_local_scalar_dense", "nonzero", "aten.index.Tensor", "aten.sort", "aten.topk")
+                if any(pattern in name for pattern in forbidden):
+                    raise AssertionError(f"Captured policy used forbidden operator: {name}")
+                return func(*args, **(kwargs or {}))
+        probe = MarginalRaggedProbe(4, 4)
+        h = torch.randn(4, 5, 4)
+        for policy in ("exact_bucket_tpot", "marginal_batch_tpot", "per_request_bayes", "survival_threshold"):
+            probe.policy_mode = policy
+            with CaptureOperationGuard():
+                keep, total, survival = probe.decide_buckets(h)
+            self.assertEqual(tuple(keep.shape), (4,))
+            self.assertEqual(tuple(total.shape), (1,))
+            self.assertEqual(tuple(survival.shape), (4, 4))
+        # Confirm the guard detects the exact regression, even on CPU.
+        with self.assertRaises(AssertionError):
+            with CaptureOperationGuard():
+                torch.tensor([4, 6, 8])[torch.tensor(1)]
+
+    def test_pairwise_ranks_preserve_adjacent_float_values_without_epsilon(self):
+        p = torch.tensor(0.5, dtype=torch.float32)
+        lower = torch.nextafter(p, torch.tensor(0.0))
+        higher = torch.nextafter(p, torch.tensor(1.0))
+        survival = torch.stack([torch.stack([p, lower]), torch.stack([higher, p])])
+        ranks, ordered = _stable_survival_ranks(survival)
+        self.assertEqual(ranks.tolist(), [1, 3, 0, 2])
+        torch.testing.assert_close(ordered, torch.stack([higher, p, p, lower]), rtol=0, atol=0)
+        keep, total = select_ragged_keep_vector(survival, torch.tensor([2, 3, 4, 6]),
+                                               torch.tensor([100., 1., 100., 100.]))
+        self.assertEqual(keep.tolist(), [0, 1])
+        self.assertEqual(int(total), 3)
+
     def test_phase1_probe_checkpoint_loads_into_exact_k3_and_k4_policies(self):
         from loop_spec.phase2.inkling_two_stage_engine import ZeroOverheadLoop1Probe
         original = ZeroOverheadLoop1Probe(hidden_dim=4)

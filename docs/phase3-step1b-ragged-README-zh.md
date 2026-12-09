@@ -54,7 +54,7 @@ Cold-L2 先运行两批不同真实问题的 untimed warmup，对每个 B 采集
 
 `C(T)=draft_ms+stage_a_ms+sb(B)+cost_scale*(sb(T)-sb(B))`。
 
-对任意非负且逐请求单调递减的 survival 矩阵，固定保留 m 个草稿时，最大的 m 个 survival 给出最大的期望提交 token 数。稳定降序排序使并列值保留同一请求早槽在前的顺序，因此精确前 m 个排名自动形成合法前缀。每个桶内补满容量不会增加该桶成本、也不会减小期望收益，所以只需对每个已捕获 T 评估 `C(T)/(B+top_(T-B)_survival_sum)`，即可覆盖所有 keep 向量的全局最优值。这对任意离散、非单调或有 kernel cliff 的成本表成立；不能用 `survival>=threshold` 重建结果，否则并列概率可能超出名额。实现用稳定排序、前缀和与精确 rank mask，复杂度 O(B*k*log(B*k))，没有 GPU→CPU 决策同步。
+对任意非负且逐请求单调递减的 survival 矩阵，固定保留 m 个草稿时，最大的 m 个 survival 给出最大的期望提交 token 数。稳定降序排序使并列值保留同一请求早槽在前的顺序，因此精确前 m 个排名自动形成合法前缀。每个桶内补满容量不会增加该桶成本、也不会减小期望收益，所以只需对每个已捕获 T 评估 `C(T)/(B+top_(T-B)_survival_sum)`，即可覆盖所有 keep 向量的全局最优值。这对任意离散、非单调或有 kernel cliff 的成本表成立；不能用 `survival>=threshold` 重建结果，否则并列概率可能超出名额。实现用精确词典序 rank、前缀和与名额 mask，没有 GPU→CPU 决策同步。当前 B*k 最大为 28，用固定大小的两两比较计算 rank（最多 784 对，O((B*k)^2)），不调用 sort/argsort/CUB，也不加可能翻转相邻 float32 概率大小关系的 epsilon 偏移。并列时按原槽位编号排序，严格保留前缀合法性。GPU 动态下标统一用 index_select，绝不使用 tensor[0-d GPU tensor]；decide_buckets 中的 buffer 行号只来自静态 Python shape 整数。
 
 这个精确性是相对于给定 survival 估计和指定成本公式，不等于对未建模的 CPU 调度/压紧成本或未知真实接受率精确。支持 cost_scale=1 与 1.25 两个 operating point；survival_threshold、per_request_bayes 和 marginal_batch_tpot 作为显式对照保留。Python policy 分支在捕获前确定，实时标定只更新被图引用的成本 buffer。Uniform k=4 使用相同 keep 决策与精确成本标定，只把每条请求扩为 max(keep)+1。
 
@@ -76,3 +76,5 @@ mixed prefill/decode、EOS 后 B=1/3 尾批及不足 q_A 的尾步可安全回�
 单测对全部 4,810 种主实验布局检验非线性/非单调/并列成本的选择器最优性，并检验 gather、反向安全补齐、pad=-1、qsl/sconv、seq_lens 与回滚数学；还检验精确 Gumbel callable 的变长分支、满桶零拷贝与带 mask 满桶分流、真实 RMS 标定/多样化生成、metadata 对象保留顺序、配置及日志汇总。
 
 自然 EOS 完全保留 Phase 1/Step 1A 的原生停止规则，不添加 stop_token_ids。每批显式保存实际 ignore_eos、finish_reason、stop_reason 和 token 长度；汇总记录 tokenizer.eos_token_id、<|im_end|> ID、停止原因计数与完整生成长度分布。如果 EOS/fixed 都达到 128，日志将能分辨原生停止未触发与参数传错，而不是推测原因。视图省略无量纲的 unit 属性，并把 probe_clean_auroc 加为 headline fallback。
+
+CUDA capture 回归检查：CPU TorchDispatchMode 禁止策略调用标量回读、动态 advanced indexing、nonzero 或 sort/topk，覆盖 exact、legacy marginal、per-request Bayes、threshold 四个分支；测试还确认旧的 tensor[scalar_tensor] 写法确实会被拦截。该检查不能替代远程 CUDA capture 复验，但可阻止本次 cuStreamSynchronize 根因再次进入代码。

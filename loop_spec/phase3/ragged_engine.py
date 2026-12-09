@@ -132,6 +132,23 @@ def exact_bucket_costs(b: int, q_a: int, stage_a_ms: float,
                 total_step_ms_by_total_tokens=costs)
 
 
+def _stable_survival_ranks(survival: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact lexicographic (survival descending, slot ascending) ranks, N<=28.
+
+    Fixed-size pairwise comparisons avoid CUB/sort workspace paths entirely.
+    No epsilon perturbation: unequal probabilities, even adjacent float32
+    values, retain their exact order. Every output rank is unique.
+    """
+    flat = survival.flatten()
+    slots = torch.arange(flat.numel(), dtype=torch.int64, device=flat.device)
+    earlier = slots.unsqueeze(0) < slots.unsqueeze(1)
+    higher = flat.unsqueeze(0) > flat.unsqueeze(1)
+    equal = flat.unsqueeze(0) == flat.unsqueeze(1)
+    ranks = (higher | (equal & earlier)).sum(dim=1)
+    ordered = torch.zeros_like(flat).scatter(0, ranks, flat)
+    return ranks, ordered
+
+
 def select_ragged_keep_vector(survival: torch.Tensor, bucket_tokens: torch.Tensor,
                               bucket_cost_ms: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Globally exact for the supplied bucket costs and monotone prefix survival.
@@ -144,17 +161,15 @@ def select_ragged_keep_vector(survival: torch.Tensor, bucket_tokens: torch.Tenso
     a probability threshold alone would overfill equal-survival ties.
     """
     b, k = survival.shape
-    values, indices = torch.sort(survival.flatten(), descending=True, stable=True)
+    ranks, values = _stable_survival_ranks(survival)
     cs = torch.cat([torch.zeros_like(values[:1]), values.cumsum(0)])
     budgets = bucket_tokens.long() - b
-    best = (bucket_cost_ms / (b + cs[budgets])).argmin()
-    budget = budgets[best]
-    chosen = torch.arange(b * k, device=survival.device) < budget
-    # Scatter sorted rank membership back into request/slot order, without a
-    # second sort and without reading a GPU scalar into Python.
-    selected = torch.zeros_like(chosen).scatter(0, indices, chosen)
+    expected = b + cs.index_select(0, budgets)
+    best = (bucket_cost_ms / expected).argmin().reshape(1)
+    budget = budgets.index_select(0, best)
+    selected = ranks < budget
     keep = selected.reshape(b, k).sum(-1).to(torch.int32)
-    return keep, bucket_tokens[best].reshape(1).to(torch.int32)
+    return keep, bucket_tokens.index_select(0, best).to(torch.int32)
 
 
 def populate_diverse_stage_b(ctrl: Any, total: int, rms_by_name: dict[str, float], *, seed: int) -> dict[str, Any]:
@@ -228,11 +243,13 @@ class MarginalRaggedProbe(ZeroOverheadLoop1Probe):
         prob = torch.sigmoid(logits / self.temperature.clamp_min(0.05)).clamp(1e-6, 1.0 - 1e-6)
         survival = torch.cumprod(prob, dim=-1)
         b, k = survival.shape
-        fixed, c = self.batch_fixed_ms[b], self.batch_c_tok_ms[b]
+        # b/k are static Python shape integers, never device scalars.
+        fixed, c = self.batch_fixed_ms.select(0, b), self.batch_c_tok_ms.select(0, b)
         if self.policy_mode == "exact_bucket_tpot":
             n = self._num_buckets[b]
-            keep, total = select_ragged_keep_vector(survival, self.exact_bucket_tokens[b, :n],
-                                                    self.exact_bucket_step_ms[b, :n])
+            keep, total = select_ragged_keep_vector(survival,
+                self.exact_bucket_tokens.select(0, b).narrow(0, 0, n),
+                self.exact_bucket_step_ms.select(0, b).narrow(0, 0, n))
             if not self.rectangular:
                 return keep, total, survival
         elif self.policy_mode == "survival_threshold":
@@ -240,10 +257,10 @@ class MarginalRaggedProbe(ZeroOverheadLoop1Probe):
         elif self.policy_mode == "per_request_bayes":
             cs = torch.cat([torch.zeros_like(survival[:, :1]), survival.cumsum(-1)], dim=-1)
             m = torch.arange(k + 1, dtype=survival.dtype, device=survival.device)
-            obj = (fixed / b + c * (1 + m)[None, :]) / (1 + cs)
+            obj = (fixed / b + c * (1 + m).unsqueeze(0)) / (1 + cs)
             keep = obj.argmin(dim=-1).to(torch.int32)
         elif self.policy_mode == "marginal_batch_tpot":
-            sorted_surv = survival.flatten().sort(descending=True).values
+            _, sorted_surv = _stable_survival_ranks(survival)
             cs = torch.cat([torch.zeros_like(sorted_surv[:1]), sorted_surv.cumsum(0)])
             n = torch.arange(b * k + 1, dtype=survival.dtype, device=survival.device)
             tpot = ((fixed + c * (b + n)) / (b + cs)).min()
