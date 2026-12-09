@@ -46,6 +46,7 @@ from loop_spec.phase3.ifm_draft_head import (
     extract_frozen_lm_head,
     extract_rows_from_parquet_records,
     freeze_target_model,
+    init_draft_head_from_target_layer,
     inspect_ifm_model_spec,
     load_all_heldout_prompts,
     load_draft_head_checkpoint,
@@ -131,21 +132,21 @@ class Phase3IFMDraftTests(unittest.TestCase):
             h_2l = IFMLightweightDraftHead(cfg_2l)
             b2 = h_2l.parameter_count_breakdown()
 
-        # Exact math for D=1536: h_norm=1536, fc_fuse=4,718,592, per_layer=29,494,272
+        # Exact math for D=1536: h_norm=1536, e_norm=1536, fc_fuse=4,718,592, per_layer=29,494,272
         self.assertEqual(b_1536_1l["n_heads"], 24)
         self.assertEqual(b_1536_1l["n_kv_heads"], 6)
         self.assertEqual(b_1536_1l["head_dim"], 64)
         self.assertEqual(b_1536_1l["mlp_dim"], 5120)
-        self.assertEqual(b_1536_1l["total_params"], 34_214_400)
-        self.assertEqual(b_1536_2l["total_params"], 63_708_672)
+        self.assertEqual(b_1536_1l["total_params"], 34_215_936)
+        self.assertEqual(b_1536_2l["total_params"], 63_710_208)
 
         # Exact math for D=2048, n_heads=16, n_kv_heads=4, head_dim=128, mlp_dim=4096:
-        # h_norm=2048, fc_fuse=8,388,608, per_layer=35,655,680 -> 1L=44,046,336, 2L=79,702,016
-        self.assertEqual(b1["total_params"], 44_046_336)
-        self.assertEqual(b2["total_params"], 79_702_016)
+        # h_norm=2048, e_norm=2048, fc_fuse=8,388,608, per_layer=35,655,680 -> 1L=44,048,384, 2L=79,704,064
+        self.assertEqual(b1["total_params"], 44_048_384)
+        self.assertEqual(b2["total_params"], 79_704_064)
         self.assertGreaterEqual(b1["total_params"], 35_000_000)
         self.assertLessEqual(b1["total_params"], 50_000_000)
-        self.assertAlmostEqual(b1["bf16_mb"], 44_046_336 * 2 / (1024 * 1024), places=4)
+        self.assertAlmostEqual(b1["bf16_mb"], 44_048_384 * 2 / (1024 * 1024), places=4)
 
         # Clean scaling for non-2048 dimensions
         for dim in (16, 128, 1024, 1536, 2560):
@@ -283,7 +284,7 @@ class Phase3IFMDraftTests(unittest.TestCase):
         )
         self.assertTrue(all(tid in short_set for tid in d_ids_gumbel))
 
-        # Verify checkpoint stores & restores draft_vocab_ids
+        # Verify checkpoint stores & restores draft_vocab_ids AND backward-compat without e_norm.weight
         with tempfile.TemporaryDirectory() as td:
             p = Path(td) / "short_ckpt.pt"
             save_draft_head_checkpoint(
@@ -291,6 +292,75 @@ class Phase3IFMDraftTests(unittest.TestCase):
             )
             _, ckpt = load_draft_head_checkpoint(p, device="cpu")
             self.assertTrue(torch.equal(ckpt["draft_vocab_ids"], short_ids))
+
+            # Simulate legacy checkpoint missing `e_norm.weight`
+            legacy_p = Path(td) / "legacy_ckpt.pt"
+            legacy_sd = {k: v for k, v in ckpt["state_dict"].items() if k != "e_norm.weight"}
+            torch.save({**ckpt, "state_dict": legacy_sd}, legacy_p)
+            legacy_head, _ = load_draft_head_checkpoint(legacy_p, device="cpu")
+            self.assertTrue(torch.allclose(legacy_head.e_norm.weight, torch.ones(16)))
+
+    def test_extract_frozen_lm_head_bf16_tol_scale1_warm_start_and_scale_invariant_feat_loss(self):
+        # 1. Simulate xLLM `model.output.final_norm -> model.output.output` with ~0.03 BF16 ULP noise:
+        #    MUST succeed with exact scale=1.0 (never noisy 0.999477 and never falling back to None!)
+        class _XLLMOutput(torch.nn.Module):
+            def __init__(self, d: int, v: int) -> None:
+                super().__init__()
+                self.final_norm = torch.nn.RMSNorm(d)
+                self.output = torch.nn.Linear(d, v, bias=False)
+
+        class _XLLMStub(torch.nn.Module):
+            def __init__(self, d: int = 16, v: int = 64) -> None:
+                super().__init__()
+                self.embed_tbl = torch.nn.Embedding(v, d)
+                self.output = _XLLMOutput(d, v)
+                # Also attach a fused wqkv + wo attention layer to test warm-start!
+                attn = torch.nn.Module()
+                attn.wqkv = torch.nn.Linear(d, d + 2 * (d // 2), bias=False)
+                attn.wo = torch.nn.Linear(d, d, bias=False)
+                attn.norm = torch.nn.RMSNorm(d)
+                lyr = torch.nn.Module()
+                lyr.attention = attn
+                self.layers = torch.nn.ModuleList([lyr])
+
+            def embed(self, tok: torch.Tensor) -> torch.Tensor:
+                return self.embed_tbl(tok)
+
+            def _finish_forward(self, h: torch.Tensor, _a, _b) -> torch.Tensor:
+                z = self.output.output(self.output.final_norm(h))
+                # Inject deterministic 0.03 BF16-like ULP perturbation (previously failed 0.02 tol!)
+                return z + 0.03
+
+        torch.manual_seed(11)
+        stub = _XLLMStub(d=16, v=64)
+        freeze_target_model(stub)
+        spec = {"model_dim": 16, "vocab_size": 64}
+        short_ids = torch.arange(32, dtype=torch.long)
+        ro = extract_frozen_lm_head(stub, spec, short_ids)
+        self.assertIsNotNone(ro)
+        assert ro is not None
+        self.assertEqual(ro.logit_scale, 1.0)
+        self.assertIn("model.output.final_norm -> model.output.output", ro.source_desc)
+        self.assertLessEqual(ro.parity_max_abs_diff, 0.05)
+
+        # 2. Verify fused-QKV warm-start from target_model.layers[-1].attention (detached clone only!)
+        h_cfg = default_draft_head_config(16, num_layers=1, n_heads=4, n_kv_heads=2, head_dim=4, max_seq_len=64)
+        head = IFMLightweightDraftHead(h_cfg)
+        ws = init_draft_head_from_target_layer(head, stub)
+        self.assertTrue(ws["matched"])
+        self.assertTrue(torch.allclose(head.layers[-1].wo.weight, stub.layers[-1].attention.wo.weight))
+        self.assertFalse(stub.layers[-1].attention.wo.weight.requires_grad)
+
+        # 3. Verify strictly scale-invariant unit-RMS feat_loss (scaling h_target by 100x gives same feat_loss!)
+        tok_ids = torch.randint(0, 32, (2, 10), dtype=torch.long)
+        h_small = torch.randn(2, 10, 16)
+        h_huge = h_small * 100.0
+        valid = torch.ones((2, 10), dtype=torch.bool)
+        head.eval()
+        with torch.no_grad():
+            _, m_small = compute_unrolled_eagle_loss(head, stub, tok_ids, h_small, valid, readout=ro, unroll_steps=1)
+            _, m_huge = compute_unrolled_eagle_loss(head, stub, tok_ids, h_huge, valid, readout=ro, unroll_steps=1)
+        self.assertAlmostEqual(m_small["feat_loss"], m_huge["feat_loss"], places=4)
 
     def test_draft_head_eagle_shift_unroll_and_zero_target_gradients(self):
         for model_kind in ("ifm_ouro", "ifm_huginn"):
