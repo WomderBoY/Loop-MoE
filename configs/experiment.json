@@ -1,6 +1,6 @@
 {
   "idea": "loop_moe_spec",
-  "stage": "phase3_step1a_inkling",
+  "stage": "phase3_step1b_ragged",
   "model": "inkling",
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "assets": [
@@ -73,24 +73,26 @@
     "probability_threshold": 0.5,
     "generation_threshold": 0.1
   },
-  "phase3_step1a": {
+  "phase3_step1b": {
     "inkling_trace_dir": "/data1/shared/wangbangyuan/runs/262f6e3d-3bb4-4097-9391-a09787ab3b0e/traces",
     "p0a_summary_path": "/data1/shared/wangbangyuan/runs/2025659d-f10e-49c2-9530-227efdc4d078/p0a_summary.json",
     "per_domain": 32,
-    "eval_split_only": "eval",
     "max_new_tokens": 128,
     "gumbel_temperature": 0.6,
-    "async_scheduling": true,
-    "expected_eval_prompts": 48,
-    "probe_policy_mode": "bayes_tpot",
     "probe_epochs": 24,
-    "context_lengths": [
-      256,
-      1024,
-      2048,
-      4096
+    "async_scheduling": true,
+    "spec_max_b": 16,
+    "batch_sizes": [
+      2,
+      4
     ],
-    "prompts_per_length": 6,
-    "spec_max_b": 16
+    "eval_prompts": 24,
+    "batch_repeats": 2,
+    "gumbel_prompts": 8,
+    "gumbel_repeats": 1,
+    "probe_policy_mode": "marginal_batch_tpot",
+    "cost_scale": 1.0,
+    "survival_threshold": null,
+    "draft_ms": 2.74
   }
 }

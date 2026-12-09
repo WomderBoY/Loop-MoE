@@ -389,7 +389,10 @@ class ContextTests(unittest.TestCase):
 class ConfigTests(unittest.TestCase):
     def test_shared_capture_native_defaults_and_exact_spec_configs(self):
         cfg = load("configs/loop_spec/phase3_step1a_inkling.json")
-        self.assertEqual(cfg, load("configs/experiment.json"))
+        active = load("configs/experiment.json")
+        active_config = {"phase3_step1a_inkling": "configs/loop_spec/phase3_step1a_inkling.json",
+                         "phase3_step1b_ragged": "configs/loop_spec/phase3_step1b_ragged.json"}
+        self.assertEqual(active, load(active_config[active["stage"]]))
         for mode in ALL_MODES:
             kwargs = build_llm_kwargs(mode, cfg, Path("model"))
             self.assertEqual(kwargs["compilation_config"]["cudagraph_capture_sizes"], UNIFIED_CUDAGRAPH_CAPTURE_SIZES)
