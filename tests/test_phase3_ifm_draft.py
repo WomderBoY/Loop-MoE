@@ -31,20 +31,26 @@ from loop_spec.cli import parser as cli_parser
 from loop_spec.config import load as load_cfg
 from loop_spec.phase3.ifm_draft_head import (
     DISTILL_TRAIN_SOURCES,
+    FrozenReadoutWrapper,
     IFMLightweightDraftHead,
     IFMTeacherAndVerifyEngine,
     NgramSuffixDrafter,
     StaticKVDraftRunner,
+    _finish_logits,
+    build_draft_vocab_shortlist,
     build_zero_leakage_audit,
     compute_unrolled_eagle_loss,
     default_draft_head_config,
     evaluate_draft_head_on_prompts,
     evaluate_ngram_on_prompts,
+    extract_frozen_lm_head,
+    extract_rows_from_parquet_records,
     freeze_target_model,
     inspect_ifm_model_spec,
     load_all_heldout_prompts,
     load_draft_head_checkpoint,
     save_draft_head_checkpoint,
+    select_train_parquet_files,
     train_draft_head_distill,
     verify_batched_collector_parity,
 )
@@ -65,6 +71,7 @@ class Phase3IFMDraftTests(unittest.TestCase):
             p3 = cfg["phase3_ifm_draft"]
             self.assertEqual(p3["eval_draft_k_list"], expected_k_list)
             self.assertEqual(int(p3["primary_draft_k"]), 7)
+            self.assertEqual(int(p3["draft_vocab_shortlist_size"]), 32768)
             self.assertAlmostEqual(float(p3["acc_gate_threshold"]), 1.8)
             self.assertAlmostEqual(float(p3["latency_gate_ms"]), 2.5)
             self.assertEqual(int(p3["bench_flush_mib"]), 256)
@@ -102,8 +109,18 @@ class Phase3IFMDraftTests(unittest.TestCase):
         ):
             py_compile.compile(py_file, doraise=True)
 
-    def test_parameter_count_2048_and_clean_scaling(self):
+    def test_parameter_count_1536_2048_and_clean_scaling(self):
         with torch.device("meta"):
+            # Live IFM Ouro/Huginn geometry: D=1536, n_heads=24, n_kv_heads=6, head_dim=64, mlp_dim=5120
+            cfg_1536_1l = default_draft_head_config(
+                1536, num_layers=1, target_n_heads=24, target_n_kv_heads=6, target_head_dim=64
+            )
+            b_1536_1l = IFMLightweightDraftHead(cfg_1536_1l).parameter_count_breakdown()
+            cfg_1536_2l = default_draft_head_config(
+                1536, num_layers=2, target_n_heads=24, target_n_kv_heads=6, target_head_dim=64
+            )
+            b_1536_2l = IFMLightweightDraftHead(cfg_1536_2l).parameter_count_breakdown()
+
             cfg_1l = default_draft_head_config(2048, num_layers=1)
             h_1l = IFMLightweightDraftHead(cfg_1l)
             b1 = h_1l.parameter_count_breakdown()
@@ -111,6 +128,14 @@ class Phase3IFMDraftTests(unittest.TestCase):
             cfg_2l = default_draft_head_config(2048, num_layers=2)
             h_2l = IFMLightweightDraftHead(cfg_2l)
             b2 = h_2l.parameter_count_breakdown()
+
+        # Exact math for D=1536: h_norm=1536, fc_fuse=4,718,592, per_layer=29,494,272
+        self.assertEqual(b_1536_1l["n_heads"], 24)
+        self.assertEqual(b_1536_1l["n_kv_heads"], 6)
+        self.assertEqual(b_1536_1l["head_dim"], 64)
+        self.assertEqual(b_1536_1l["mlp_dim"], 5120)
+        self.assertEqual(b_1536_1l["total_params"], 34_214_400)
+        self.assertEqual(b_1536_2l["total_params"], 63_708_672)
 
         # Exact math for D=2048, n_heads=16, n_kv_heads=4, head_dim=128, mlp_dim=4096:
         # h_norm=2048, fc_fuse=8,388,608, per_layer=35,655,680 -> 1L=44,046,336, 2L=79,702,016
@@ -121,11 +146,149 @@ class Phase3IFMDraftTests(unittest.TestCase):
         self.assertAlmostEqual(b1["bf16_mb"], 44_046_336 * 2 / (1024 * 1024), places=4)
 
         # Clean scaling for non-2048 dimensions
-        for dim in (16, 128, 1024, 2560):
+        for dim in (16, 128, 1024, 1536, 2560):
             c = default_draft_head_config(dim, num_layers=1)
             self.assertEqual(c["n_heads"] * c["head_dim"], dim)
             self.assertEqual(c["n_heads"] % c["n_kv_heads"], 0)
-            self.assertEqual(c["mlp_dim"], 2 * dim)
+
+    def test_parquet_shard_selection_and_row_extraction_zero_datasets_dep(self):
+        # 1. GSM8K: selects main/train-*.parquet, NEVER test
+        gsm_files = [
+            "README.md",
+            "main/test-00000-of-00001.parquet",
+            "main/train-00000-of-00001.parquet",
+            "socratic/train-00000-of-00001.parquet",
+        ]
+        self.assertEqual(select_train_parquet_files(gsm_files, "math"), ["main/train-00000-of-00001.parquet"])
+
+        # 2. MBPP: selects full/train-*.parquet, NEVER test/eval
+        mbpp_files = [
+            "full/test-00000-of-00001.parquet",
+            "full/train-00000-of-00001.parquet",
+            "full/validation-00000-of-00001.parquet",
+            "sanitized/test-00000-of-00001.parquet",
+        ]
+        self.assertEqual(select_train_parquet_files(mbpp_files, "code"), ["full/train-00000-of-00001.parquet"])
+
+        # 3. UltraChat: selects ONLY shard 00000 of train_sft, NEVER shard 00001/00002 or test_sft
+        uc_files = [
+            "data/test_sft-00000-of-00001.parquet",
+            "data/train_sft-00000-of-00003.parquet",
+            "data/train_sft-00001-of-00003.parquet",
+            "data/train_sft-00002-of-00003.parquet",
+        ]
+        self.assertEqual(select_train_parquet_files(uc_files, "text"), ["data/train_sft-00000-of-00003.parquet"])
+
+        # 4. Row extraction across all 3 domains
+        math_rows = extract_rows_from_parquet_records(
+            [{"question": "2+2?", "answer": "4"}, {"question": "", "answer": "skip"}],
+            domain="math", repo="openai/gsm8k", split="train", revision="rev1", limit=5,
+        )
+        self.assertEqual(len(math_rows), 1)
+        self.assertIn("2+2?\n4", math_rows[0]["text"])
+
+        code_rows = extract_rows_from_parquet_records(
+            [{"text": "Sum a list", "code": "def f(x): return sum(x)"}],
+            domain="code", repo="google-research-datasets/mbpp", split="train", revision="rev2", limit=5,
+        )
+        self.assertEqual(len(code_rows), 1)
+        self.assertIn("```python\ndef f(x): return sum(x)\n```", code_rows[0]["text"])
+
+        text_rows = extract_rows_from_parquet_records(
+            [
+                {
+                    "messages": [
+                        {"role": "user", "content": "Hello"},
+                        {"role": "assistant", "content": "Hi there!"},
+                        {"role": "user", "content": "Second turn"},
+                    ]
+                }
+            ],
+            domain="text", repo="HuggingFaceH4/ultrachat_200k", split="train_sft", revision="rev3", limit=5,
+        )
+        self.assertEqual(len(text_rows), 1)
+        self.assertEqual(text_rows[0]["text"], "Hello\n\nHi there!")
+
+    def test_frozen_lm_head_shortlist_extraction_parity_training_and_runner_mapping(self):
+        model = _FakeIFMModel("ifm_ouro", dim=16, inter_dim=24, vocab_size=32, num_experts=25, seed=41)
+        freeze_target_model(model)
+        spec = inspect_ifm_model_spec(model, "ifm_ouro")
+
+        # Build shortlist of size 16 strictly from synthetic training trajectories (vocab=32)
+        trajs = [
+            {"token_ids": torch.tensor([5, 5, 5, 12, 12, 7, 29, 3, 5, 12], dtype=torch.int32)},
+            {"token_ids": torch.tensor([7, 7, 7, 7, 20, 20, 31], dtype=torch.int32)},
+        ]
+        short_ids, smeta = build_draft_vocab_shortlist(
+            trajs, vocab_size=32, shortlist_size=16, special_ids=(0, 1)
+        )
+        self.assertEqual(int(short_ids.shape[0]), 16)
+        self.assertEqual(len(set(short_ids.tolist())), 16)
+        self.assertIn(0, short_ids.tolist())
+        self.assertIn(1, short_ids.tolist())
+        self.assertIn(7, short_ids.tolist())  # most frequent token
+        self.assertIn(5, short_ids.tolist())
+        self.assertAlmostEqual(smeta["train_token_coverage"], 1.0, places=5)
+
+        # Extract frozen LM head and verify exact parity vs model._finish_forward!
+        readout = extract_frozen_lm_head(model, spec, short_ids)
+        self.assertIsNotNone(readout)
+        assert readout is not None
+        self.assertLess(readout.parity_max_abs_diff, 1e-5)
+        self.assertFalse(readout.weight_short.requires_grad)
+
+        torch.manual_seed(77)
+        h_probe = torch.randn(2, 5, 16)
+        with torch.no_grad():
+            z_short = readout.forward_shortlist(h_probe)
+            z_full_sliced = _finish_logits(model, h_probe).index_select(-1, short_ids)
+            self.assertLess(float((z_short - z_full_sliced).abs().max().item()), 1e-5)
+
+        # Verify unrolled training with shortlist readout (including out-of-shortlist tokens!)
+        head_cfg = default_draft_head_config(16, num_layers=1, max_seq_len=64)
+        head = IFMLightweightDraftHead(head_cfg)
+        # Include tokens both inside and outside short_ids
+        oov_tok = next(t for t in range(32) if t not in set(short_ids.tolist()))
+        tok_ids = torch.tensor([[5, 7, oov_tok, 12, 5, oov_tok, 7, 12, 5, 7]], dtype=torch.long)
+        h_tgt = torch.randn(1, 10, 16)
+        valid = torch.ones((1, 10), dtype=torch.bool)
+
+        loss, m = compute_unrolled_eagle_loss(
+            head, model, tok_ids, h_tgt, valid, readout=readout, unroll_steps=3, use_grad_checkpoint=True
+        )
+        loss.backward()
+        self.assertTrue(torch.isfinite(loss))
+        self.assertGreater(m["loss"], 0.0)
+        for p in head.parameters():
+            self.assertIsNotNone(p.grad)
+            self.assertTrue(torch.isfinite(p.grad).all())
+        for tp in model.parameters():
+            self.assertIsNone(tp.grad)
+        self.assertIsNone(readout.weight_short.grad)
+
+        # Verify StaticKVDraftRunner with shortlist maps local idx -> exact full vocab IDs (T=0 & Gumbel T=0.6)
+        head.eval()
+        runner_short = StaticKVDraftRunner(head, model, readout=readout, max_seq_len=64)
+        runner_short.sync_target_prefix(h_tgt[0, :3], tok_ids[0, 1:4], start_pos=0)
+        d_ids_greedy, d_probs_greedy = runner_short.draft_k_eager(h_tgt[0, 3], 5, k=4, temperature=0.0)
+        self.assertEqual(len(d_ids_greedy), 4)
+        short_set = set(short_ids.tolist())
+        self.assertTrue(all(tid in short_set for tid in d_ids_greedy))
+        self.assertTrue(all(0.0 <= p <= 1.0 for p in d_probs_greedy))
+
+        d_ids_gumbel, _ = runner_short.draft_k_eager(
+            h_tgt[0, 3], 5, k=4, temperature=0.6, start_out_pos=1, seed=123
+        )
+        self.assertTrue(all(tid in short_set for tid in d_ids_gumbel))
+
+        # Verify checkpoint stores & restores draft_vocab_ids
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "short_ckpt.pt"
+            save_draft_head_checkpoint(
+                p, head, model_kind="ifm_ouro", train_info={}, audit_sha256="abc", draft_vocab_ids=short_ids
+            )
+            _, ckpt = load_draft_head_checkpoint(p, device="cpu")
+            self.assertTrue(torch.equal(ckpt["draft_vocab_ids"], short_ids))
 
     def test_draft_head_eagle_shift_unroll_and_zero_target_gradients(self):
         for model_kind in ("ifm_ouro", "ifm_huginn"):

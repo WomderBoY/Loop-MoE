@@ -55,6 +55,7 @@
     "onpolicy_max_new_tokens": 96,
     "onpolicy_max_prompt_len": 128,
     "max_seq_len": 2048,
+    "draft_vocab_shortlist_size": 32768,
     "n_heads": null,
     "n_kv_heads": null,
     "head_dim": null,

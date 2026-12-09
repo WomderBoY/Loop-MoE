@@ -9,7 +9,9 @@
 <signal name="draft_2l_cg_cold_ms" label="2-Layer CG Draft (Cold-L2)" unit="ms" digits="2" better="lower" />
 <signal name="best_draft_cg_ms" label="Best Draft Head CG (Cold-L2)" unit="ms" digits="2" better="lower" />
 <signal name="best_draft_layers_ms" label="Draft Layers Only (Cold-L2)" unit="ms" digits="2" better="lower" />
-<signal name="best_draft_lm_head_ms" label="Frozen LM Head Only (Cold-L2)" unit="ms" digits="2" better="lower" />
+<signal name="best_draft_lm_head_ms" label="Frozen LM Head Only (32k Cold-L2)" unit="ms" digits="2" better="lower" />
+<signal name="best_full_vocab_acc_len" label="Best Head Full-250k Acc Len" unit="tok" digits="2" better="higher" />
+<signal name="best_full_vocab_cg_cold_ms" label="Best Head Full-250k CG (Cold-L2)" unit="ms" digits="2" better="lower" />
 <signal name="ngram_lookup_us" label="N-gram Lookup Latency" unit="us" digits="1" better="lower" />
 <signal name="train_loss" label="Train Loss" digits="3" better="lower" />
 <signal name="kl_loss" label="Forward KL Loss" digits="3" better="lower" />
@@ -20,7 +22,7 @@
 <signal name="passes_acc_gate" label="Acceptance Gate (&gt;=1.8)" digits="0" labels='{"1":"PASS","0":"FAIL"}' />
 <signal name="passes_latency_gate" label="Latency Gate (&lt;=2.5ms)" digits="0" labels='{"1":"PASS","0":"FAIL"}' />
 <view headline="best_draft_acc_len best_draft_cg_ms passes_acc_gate passes_latency_gate zero_leakage_verified">
-  <stats of="draft_1l_acc_len draft_2l_acc_len ngram_acc_len best_draft_acc_len best_draft_gumbel_acc_len draft_1l_cg_warm_ms draft_1l_cg_cold_ms draft_2l_cg_warm_ms draft_2l_cg_cold_ms best_draft_cg_ms best_draft_layers_ms best_draft_lm_head_ms ngram_lookup_us zero_leakage_verified passes_acc_gate passes_latency_gate" />
+  <stats of="draft_1l_acc_len draft_2l_acc_len ngram_acc_len best_draft_acc_len best_draft_gumbel_acc_len best_full_vocab_acc_len draft_1l_cg_warm_ms draft_1l_cg_cold_ms draft_2l_cg_warm_ms draft_2l_cg_cold_ms best_draft_cg_ms best_draft_layers_ms best_draft_lm_head_ms best_full_vocab_cg_cold_ms ngram_lookup_us zero_leakage_verified passes_acc_gate passes_latency_gate" />
   <chart phase="train_1layer" title="1-Layer Draft Head Distillation" y="train_loss val_top1_acc" ghost="false" />
   <chart phase="train_2layer" title="2-Layer Draft Head Distillation" y="train_loss val_top1_acc" ghost="false" />
 </view>

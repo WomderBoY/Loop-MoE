@@ -6,7 +6,7 @@
     {"phase": "collect_teacher", "of": 1440, "unit": "seqs"},
     {"phase": "train_1layer", "of": 8, "unit": "epochs"},
     {"phase": "train_2layer", "of": 8, "unit": "epochs"},
-    {"phase": "eval_gate", "of": 4, "unit": "evals"},
+    {"phase": "eval_gate", "of": 5, "unit": "evals"},
     {"phase": "summarize", "of": 1, "unit": "summary"}
   ]
 }
