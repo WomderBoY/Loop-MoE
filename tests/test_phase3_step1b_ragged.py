@@ -22,11 +22,14 @@ from loop_spec.config import load
 from loop_spec.phase2.inkling_two_stage_engine import install_coupled_gumbel_dspark
 from loop_spec.phase3.ragged_engine import (
     RAGGED_TOKEN_BUCKETS, MarginalRaggedProbe, RaggedTwoStageController,
-    fit_marginal_cost, make_ragged_layout,
+    fit_marginal_cost, make_ragged_layout, exact_bucket_costs, select_ragged_keep_vector,
+    populate_diverse_stage_b,
 )
 from loop_spec.phase3.inkling_step1_ragged import (
     MODES, PHASES, balanced_eval_prompts, ragged_llm_kwargs,
     summarize_ragged, compact_log_summary, ragged_headlines, run_ragged_worker,
+    _timed_batch, aggregate_batches,
+    load_ragged_probe,
 )
 from loop_spec.phase3.inkling_step1 import UNIFIED_CUDAGRAPH_CAPTURE_SIZES
 
@@ -36,6 +39,9 @@ def controller_fixture(b=4, q_a=5):
     ctrl.q_a, ctrl.capture_batch_sizes = q_a, (b,)
     ctrl._max_b, ctrl._max_t, ctrl.hidden_dim, ctrl.device = b, b * q_a, 3, torch.device("cpu")
     ctrl.uniform_ablation = False
+    ctrl.collect_warmup_moments = False
+    ctrl.warmup_carry_moments = {}
+    ctrl.zero_copy_full_counts = {}
     ctrl.ragged_bucket_counts, ctrl.bucket_counts, ctrl.native_fallback_counts = {}, {}, {}
     ctrl.shed_steps_total, ctrl.pending_ttft_arm = 0, False
     t = b * q_a
@@ -81,6 +87,8 @@ class LayoutTests(unittest.TestCase):
     def test_all_4810_possible_layouts_are_bounded_and_exact(self):
         checked = 0
         for (b, qa), buckets in RAGGED_TOKEN_BUCKETS.items():
+            if qa == 4:
+                continue
             for keep in itertools.product(range(qa), repeat=b):
                 layout = make_ragged_layout(keep, qa)
                 self.assertTrue(np.all(layout.q_active <= layout.q_pad))
@@ -124,6 +132,58 @@ class LayoutTests(unittest.TestCase):
 
 
 class MetadataTests(unittest.TestCase):
+    def test_full_bucket_is_zero_copy_but_masked_full_bucket_is_not(self):
+        from collections import namedtuple
+        for keep in ((4, 4), (4, 3)):
+            ctrl, batch = controller_fixture(2)
+            runner = ctrl.runner
+            ctrl._has_aux = False
+            ctrl._out_hidden = torch.zeros(10, 3)
+            ctrl._sync_pack_cpu = torch.tensor([sum(k + 1 for k in keep), *keep], dtype=torch.int32)
+            ctrl._sync_pack_gpu = ctrl._sync_pack_cpu.clone()
+            events = []
+            ctrl.stage_a_graphs = {(2, 5): SimpleNamespace(replay=lambda: events.append("A"))}
+            ctrl.full_stage_b_graphs = {2: SimpleNamespace(replay=lambda: events.append("fullB"))}
+            ctrl.stage_b_graphs = {(2, 10): SimpleNamespace(replay=lambda: events.append("maskedB"))}
+            runner.cudagraph_manager = SimpleNamespace(run_fullgraph=lambda d: self.fail("unexpected native graph"))
+            state_cls = namedtuple("State", "input_batch hidden_states aux_hidden_states attn_metadata slot_mappings_by_layer")
+            native_state = []
+            def execute(scheduler):
+                output = runner.cudagraph_manager.run_fullgraph(SimpleNamespace(num_reqs=2, uniform_token_count=5))
+                state = state_cls(batch, output, None, object(), object())
+                native_state.append(state)
+                runner.execute_model_state = state
+            runner.execute_model = execute
+            runner.sample_tokens = lambda grammar: runner.execute_model_state.input_batch.num_tokens
+            original_compact = ctrl.compact_ragged
+            def compact(*args):
+                events.append("compact")
+                if keep == (4, 4):
+                    self.fail("Full survivors must not compact")
+                return original_compact(*args)
+            ctrl.compact_ragged = compact
+            ctrl._install_hooks()
+            ids, positions, lengths = batch.input_ids.clone(), batch.positions.clone(), batch.seq_lens.clone()
+            schedule = SimpleNamespace(num_scheduled_tokens={"a": 5, "b": 5},
+                scheduled_spec_decode_tokens={"a": [1] * 4, "b": [1] * 4}, scheduled_new_reqs=[])
+            runner.execute_model(schedule)
+            if keep == (4, 4):
+                self.assertEqual(events, ["A", "fullB"])
+                self.assertIs(runner.execute_model_state, native_state[0])
+                self.assertIs(runner.execute_model_state.input_batch, batch)
+                self.assertEqual(ctrl.zero_copy_full_counts, {"2": 1})
+                torch.testing.assert_close(batch.input_ids, ids)
+                torch.testing.assert_close(batch.positions, positions)
+                torch.testing.assert_close(batch.seq_lens, lengths)
+            else:
+                self.assertEqual(events, ["A", "compact", "maskedB"])
+                self.assertIsNot(runner.execute_model_state, native_state[0])
+                self.assertEqual(int(runner.execute_model_state.input_batch.input_ids[-1]), -1)
+                self.assertEqual(ctrl.zero_copy_full_counts, {})
+            self.assertEqual(ctrl.ragged_bucket_counts, {"B2_T10": 1})
+            self.assertIs(runner.execute_model_state.attn_metadata, native_state[0].attn_metadata)
+            self.assertIs(runner.execute_model_state.slot_mappings_by_layer, native_state[0].slot_mappings_by_layer)
+
     def test_exact_compaction_metadata_and_rejection_rollback(self):
         cases = ((0, 4), (4, 4), (0, 3), (0, 2, 3, 4), (0, 0, 0, 0), (4, 4, 4, 3), (0, 1, 2, 3))
         for keep in cases:
@@ -187,7 +247,7 @@ class MetadataTests(unittest.TestCase):
         self.assertEqual(compact.input_ids.tolist().count(-1), 8)
         self.assertEqual(compact.query_start_loc.tolist(), [0, 4, 8, 12, 16])
 
-    def test_hook_replaces_compact_metadata_before_stage_b_and_sampling(self):
+    def test_hook_preserves_native_metadata_without_any_rebuild(self):
         from collections import namedtuple
         ctrl, batch = controller_fixture(2)
         keep = (0, 3)
@@ -209,17 +269,16 @@ class MetadataTests(unittest.TestCase):
         runner.execute_model = execute
         runner.sample_tokens = lambda grammar: runner.execute_model_state.input_batch.num_tokens
         def md(compact):
-            events.append("metadata")
-            return "newmd", "newslots"
+            raise AssertionError("Per-step metadata rebuilding is forbidden")
         ctrl._runtime_metadata = md
         ctrl._install_hooks()
         scheduler = SimpleNamespace(num_scheduled_tokens={"a": 5, "b": 5},
             scheduled_spec_decode_tokens={"a": [1] * 4, "b": [1] * 4}, scheduled_new_reqs=[])
         runner.execute_model(scheduler)
-        self.assertEqual(events, ["A", "metadata", "B"])
+        self.assertEqual(events, ["A", "B"])
         self.assertEqual(runner.sample_tokens(None), 5)
-        self.assertEqual(runner.execute_model_state.attn_metadata, "newmd")
-        self.assertEqual(runner.execute_model_state.slot_mappings_by_layer, "newslots")
+        self.assertEqual(runner.execute_model_state.attn_metadata, "oldmd")
+        self.assertEqual(runner.execute_model_state.slot_mappings_by_layer, "oldslots")
         self.assertEqual(ctrl.ragged_bucket_counts, {"B2_T5": 1})
         # A mixed step cannot enter Stage A.
         scheduler.scheduled_new_reqs = [object()]
@@ -261,6 +320,78 @@ class MetadataTests(unittest.TestCase):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_phase1_probe_checkpoint_loads_into_exact_k3_and_k4_policies(self):
+        from loop_spec.phase2.inkling_two_stage_engine import ZeroOverheadLoop1Probe
+        original = ZeroOverheadLoop1Probe(hidden_dim=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "probe.pt"
+            torch.save(dict(hidden_dim=4, state_dict=original.state_dict()), path)
+            for qa in (4, 5, 8):
+                restored = load_ragged_probe(path, qa, torch.device("cpu"))
+                torch.testing.assert_close(restored.linear.weight, original.linear.weight)
+                self.assertEqual(len(restored.slot_idx_1based), qa - 1)
+                self.assertEqual(restored.exact_bucket_tokens.shape, (5, 9))
+
+    def test_exact_nonlinear_bucket_policy_against_all_4810_layouts(self):
+        visited = 0
+        for (b, qa), buckets in RAGGED_TOKEN_BUCKETS.items():
+            if qa == 4:
+                continue
+            cuts = np.array(list(itertools.product(range(qa), repeat=b)))
+            active = b + cuts.sum(1)
+            snapped = np.searchsorted(buckets, active)
+            rng = np.random.default_rng(b * 100 + qa)
+            for scale in (1.0, 1.25):
+                for shape in ("cliff", "nonmonotone", "ties"):
+                    probabilities = rng.uniform(0.2, 0.99, (b, qa - 1))
+                    survival = np.cumprod(probabilities, axis=1).astype(np.float32)
+                    if shape == "ties":
+                        survival.fill(0.5)
+                    measured = {t: 3.0 + 0.23 * t + (1.24 if t > 16 else 0) for t in buckets}
+                    if shape == "nonmonotone":
+                        measured[buckets[-2]] = 2.0  # arbitrary nonmonotone hardware curve
+                    curve = exact_bucket_costs(b, qa, 4.0, measured, cost_scale=scale)
+                    costs = np.array([curve["total_step_ms_by_total_tokens"][t] for t in buckets])
+                    cs = np.concatenate([np.zeros((b, 1)), np.cumsum(survival, axis=1)], axis=1)
+                    expected = b + cs[np.arange(b)[None, :], cuts].sum(1)
+                    optimum = np.min(costs[snapped] / expected)
+                    keep, total = select_ragged_keep_vector(torch.from_numpy(survival), torch.tensor(buckets),
+                                                            torch.tensor(costs, dtype=torch.float32))
+                    got = tuple(keep.tolist())
+                    self.assertEqual(sum(got) + b, int(total))
+                    actual = curve["total_step_ms_by_total_tokens"][int(total)] / (b + sum(cs[i, k] for i, k in enumerate(got)))
+                    self.assertAlmostEqual(actual, optimum, places=6)
+                    self.assertTrue(all(0 <= k < qa for k in got))
+            visited += len(cuts)
+        self.assertEqual(visited, 4810)
+
+    def test_stable_ties_fill_exact_budget_and_cliff_is_not_smoothed(self):
+        buckets = torch.tensor([4, 6, 8, 10, 12, 16, 20])
+        costs = torch.tensor([100., 1., 100., 100., 100., 100., 100.])
+        keep, total = select_ragged_keep_vector(torch.full((4, 4), 0.5), buckets, costs)
+        self.assertEqual(keep.tolist(), [2, 0, 0, 0])
+        self.assertEqual(int(total), 6)
+        survival = torch.cumprod(torch.full((4, 4), 0.98), -1)
+        curve = {int(t): 4.0 + 0.2 * int(t) + (8.0 if t > 16 else 0) for t in buckets}
+        exact = exact_bucket_costs(4, 5, 3.0, curve)
+        keep, total = select_ragged_keep_vector(survival, buckets,
+            torch.tensor(list(exact["total_step_ms_by_total_tokens"].values())))
+        self.assertEqual(int(total), 16)
+        self.assertEqual(int(keep.sum()), 12)
+
+    def test_exact_policy_buffers_and_k3_b4_diagnostic_capacity(self):
+        probe = MarginalRaggedProbe(4, 3)
+        probe.policy_mode = "exact_bucket_tpot"
+        buckets = RAGGED_TOKEN_BUCKETS[(4, 4)]
+        curve = exact_bucket_costs(4, 4, 3.0, {t: 2.0 + 0.2 * t for t in buckets}, cost_scale=1.25)
+        probe.set_exact_costs(curve)
+        logits = torch.tensor([[1.0, 0.0, -1.0]] * 4)
+        with patch.object(probe, "forward_slot_logits", return_value=logits):
+            keep, total, _ = probe.decide_buckets(torch.empty(4, 4, 4))
+        self.assertIn(int(total), buckets)
+        self.assertLessEqual(int(total), 16)
+        self.assertEqual(int(keep.sum()) + 4, int(total))
+
     def test_marginal_batch_cut_matches_exhaustive_joint_objective(self):
         for b, k in ((2, 4), (4, 4), (2, 7), (4, 7)):
             probe = MarginalRaggedProbe(4, k)
@@ -310,7 +441,70 @@ class PolicyTests(unittest.TestCase):
         self.assertLess(src.index('probe.policy_mode ='), src.index('ctrl = RaggedTwoStageController('))
 
 
+class DiverseCalibrationTests(unittest.TestCase):
+    def test_diverse_normals_match_real_rms_and_are_reproducible(self):
+        ctrl = SimpleNamespace(device=torch.device("cpu"), _sb_stack_0=torch.empty(32, 256),
+            _sb_prelude_partial=torch.empty(32, 256), _sb_prelude_dests=torch.empty(2, 32, 256),
+            _sb_bank=torch.empty(2, 32, 256), _sb_aux_a=[torch.empty(32, 256)])
+        rms = dict(stack_0=0.5, prelude_partial=1.0, prelude_dests=1.5, bank=2.0, aux_0=2.5)
+        stats = populate_diverse_stage_b(ctrl, 20, rms, seed=71)
+        before = ctrl._sb_stack_0[:20].clone()
+        self.assertFalse(torch.equal(before[0], before[1]))
+        self.assertGreater(stats["stack0_row_variance"], 0.1)
+        for name, target in rms.items():
+            self.assertAlmostEqual(stats["observed_rms"][name] / target, 1.0, delta=0.05)
+        again = populate_diverse_stage_b(ctrl, 20, rms, seed=71)
+        torch.testing.assert_close(ctrl._sb_stack_0[:20], before, rtol=0, atol=0)
+        self.assertEqual(stats, again)
+        populate_diverse_stage_b(ctrl, 16, rms, seed=71)
+        torch.testing.assert_close(ctrl._sb_stack_0[:16], before[:16], rtol=0, atol=0)
+        with self.assertRaises(ValueError):
+            populate_diverse_stage_b(ctrl, 20, {**rms, "bank": 0.0}, seed=71)
+
+    def test_warmup_moments_are_measured_and_capped_before_calibration(self):
+        ctrl, _ = controller_fixture(2)
+        for _ in range(6):
+            ctrl._record_warmup_moments(2)
+        self.assertEqual(len(ctrl.warmup_carry_moments[2]), 4)
+        self.assertAlmostEqual(ctrl.warmup_carry_moments[2][0]["stack_0"],
+                               float(ctrl._carry_stack_0.square().mean().sqrt()))
+        source = inspect.getsource(run_ragged_worker)
+        self.assertLess(source.index("ctrl.collect_warmup_moments = True"), source.index("live = cold_l2_ragged_calibration"))
+        self.assertLess(source.index("llm.generate"), source.index("live = cold_l2_ragged_calibration"))
+
+
 class SummaryAndConfigTests(unittest.TestCase):
+    def test_eos_sampling_uses_native_defaults_and_records_stopping(self):
+        calls = []
+        class SamplingParams:
+            def __init__(self, **kwargs):
+                self.__dict__.update(kwargs)
+        ctrl = SimpleNamespace(bucket_counts={}, ragged_bucket_counts={})
+        class Event:
+            def __init__(self, **kwargs):
+                pass
+            def record(self):
+                pass
+            def synchronize(self):
+                pass
+            def elapsed_time(self, other):
+                return 5.0 if other is ctrl.ev_ttft else 20.0
+        def generate(prompts, params, use_tqdm):
+            calls.extend(params)
+            ctrl.ev_ttft = Event()
+            return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 2], finish_reason="stop", stop_reason=99)]),
+                    SimpleNamespace(outputs=[SimpleNamespace(token_ids=[1, 2, 3], finish_reason="length", stop_reason=None)])]
+        rows = [dict(id="a", domain="math", prompt_token_ids=[5]), dict(id="b", domain="code", prompt_token_ids=[6])]
+        with patch.dict(sys.modules, {"vllm": SimpleNamespace(SamplingParams=SamplingParams)}), patch("torch.cuda.Event", Event), patch("torch.cuda.synchronize"):
+            timing, tokens = _timed_batch(SimpleNamespace(generate=generate), ctrl, rows, b=2, rep=0,
+                ignore_eos=False, temperature=0.0, seed=7, max_new_tokens=128, indices={"a": 0, "b": 1})
+        self.assertTrue(all(p.ignore_eos is False for p in calls))
+        self.assertTrue(all(p.logprobs is None and not hasattr(p, "stop_token_ids") for p in calls))
+        self.assertEqual(timing["finish_reason_counts"], {"stop": 1, "length": 1})
+        aggregate = aggregate_batches(dict(batch_rows=[timing], token_rows=tokens), 2)
+        self.assertEqual(aggregate["ignore_eos_values"], [False])
+        self.assertEqual(aggregate["generated_length_distribution"], {2: 1, 3: 1})
+
     def test_balanced_mixed_domain_batches_are_deterministic(self):
         prompts = [dict(id=f"{d}{i}", domain=d, calib_split="eval") for d in ("math", "code", "text") for i in range(8)]
         result = balanced_eval_prompts(prompts)
@@ -369,8 +563,9 @@ class SummaryAndConfigTests(unittest.TestCase):
             self.assertEqual(kw["gpu_memory_utilization"], 0.78)
             if mode == "ar":
                 self.assertIsNone(kw["speculative_config"])
-            elif "k4" in mode:
-                self.assertEqual(kw["speculative_config"]["num_speculative_tokens_per_batch_size"], [[1, 16, 4]])
+            elif "k4" in mode or "k3" in mode:
+                k = 3 if "k3" in mode else 4
+                self.assertEqual(kw["speculative_config"]["num_speculative_tokens_per_batch_size"], [[1, 16, k]])
             else:
                 self.assertNotIn("num_speculative_tokens_per_batch_size", kw["speculative_config"])
 
@@ -381,6 +576,8 @@ class SummaryAndConfigTests(unittest.TestCase):
         self.assertEqual(plan["plan"][2]["of"], len(MODES))
         view = ET.fromstring("<root>" + Path("configs/loop_spec/phase3_step1b_ragged_view.xml").read_text() + "</root>")
         signals = {s.attrib["name"] for s in view.findall("signal")}
+        self.assertFalse(any(e.attrib.get("unit") == "" for e in view.iter()))
+        self.assertIn("probe_clean_auroc", view.find("view").attrib["headline"].split())
         for stats in view.findall(".//stats"):
             self.assertTrue(set(stats.attrib["of"].split()) <= signals)
         with tempfile.TemporaryDirectory() as tmp:

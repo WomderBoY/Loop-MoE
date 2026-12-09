@@ -22,6 +22,7 @@ from ..phase2.inkling_two_stage_engine import (
 )
 
 RAGGED_TOKEN_BUCKETS = {
+    (4, 4): (4, 6, 8, 10, 12, 16),  # tile-boundary diagnostic, max T=16
     (2, 5): (2, 3, 4, 5, 6, 8, 10),
     (2, 8): (2, 3, 4, 5, 6, 8, 10, 12, 16),
     (4, 5): (4, 6, 8, 10, 12, 16, 20),
@@ -111,13 +112,87 @@ def fit_marginal_cost(b: int, q_a: int, stage_a_ms: float,
                 rmse_ms=float(np.sqrt(np.mean(residual ** 2))), draft_ms=draft_ms)
 
 
+def exact_bucket_costs(b: int, q_a: int, stage_a_ms: float,
+                       stage_b_ms: dict[int, float], *, draft_ms: float = 2.74,
+                       cost_scale: float = 1.0) -> dict[str, Any]:
+    """Preserve arbitrary measured cliffs; scale only the cost above the anchor bucket."""
+    buckets = token_buckets(b, q_a)
+    if (set(stage_b_ms) != set(buckets) or not all(np.isfinite(x) for x in (cost_scale, stage_a_ms, draft_ms))
+            or cost_scale <= 0 or stage_a_ms < 0 or draft_ms < 0):
+        raise ValueError("Exact costs need all captured buckets and nonnegative fixed costs")
+    values = np.array([stage_b_ms[t] for t in buckets], dtype=np.float64)
+    if not np.all(np.isfinite(values)) or np.any(values <= 0):
+        raise ValueError("Stage-B costs must be finite and positive")
+    sb0 = float(values[0])
+    costs = {t: float(draft_ms + stage_a_ms + sb0 + cost_scale * (stage_b_ms[t] - sb0)) for t in buckets}
+    if any(c <= 0 for c in costs.values()):
+        raise ValueError("Scaled total costs must stay positive")
+    return dict(batch_size=b, q_a=q_a, stage_a_ms=stage_a_ms, draft_ms=draft_ms,
+                cost_scale=cost_scale, sb0_ms=sb0, stage_b_ms_by_total_tokens=stage_b_ms,
+                total_step_ms_by_total_tokens=costs)
+
+
+def select_ragged_keep_vector(survival: torch.Tensor, bucket_tokens: torch.Tensor,
+                              bucket_cost_ms: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Globally exact for the supplied bucket costs and monotone prefix survival.
+
+    For a fixed m, the top m slots maximize expected commits. Stable ties retain
+    earlier slots of each row, so the selected set is prefix-valid. A bucket's
+    cost is unchanged when filling its remaining capacity, hence considering
+    exactly T-B slots for every captured T covers an optimum over ALL layouts,
+    even if bucket costs are nonmonotone. Rank selection fills exactly m slots;
+    a probability threshold alone would overfill equal-survival ties.
+    """
+    b, k = survival.shape
+    values, indices = torch.sort(survival.flatten(), descending=True, stable=True)
+    cs = torch.cat([torch.zeros_like(values[:1]), values.cumsum(0)])
+    budgets = bucket_tokens.long() - b
+    best = (bucket_cost_ms / (b + cs[budgets])).argmin()
+    budget = budgets[best]
+    chosen = torch.arange(b * k, device=survival.device) < budget
+    # Scatter sorted rank membership back into request/slot order, without a
+    # second sort and without reading a GPU scalar into Python.
+    selected = torch.zeros_like(chosen).scatter(0, indices, chosen)
+    keep = selected.reshape(b, k).sum(-1).to(torch.int32)
+    return keep, bucket_tokens[best].reshape(1).to(torch.int32)
+
+
+def populate_diverse_stage_b(ctrl: Any, total: int, rms_by_name: dict[str, float], *, seed: int) -> dict[str, Any]:
+    """Independent token activations matched to REAL warmup carry RMS, untimed.
+
+    This is a reproducible routing-diversity proxy, not a measurement of the
+    resulting expert union. Actual expert union/HBM attribution is not asserted.
+    """
+    targets = dict(stack_0=(ctrl._sb_stack_0, 0), prelude_partial=(ctrl._sb_prelude_partial, 0),
+                   prelude_dests=(ctrl._sb_prelude_dests, 1), bank=(ctrl._sb_bank, 1))
+    targets.update({f"aux_{i}": (x, 0) for i, x in enumerate(ctrl._sb_aux_a)})
+    gen = torch.Generator(device=ctrl.device).manual_seed(seed)
+    observed = {}
+    for name, (storage, token_axis) in targets.items():
+        rms = float(rms_by_name[name])
+        if not np.isfinite(rms) or rms < 0 or (name in ("stack_0", "prelude_partial", "prelude_dests", "bank") and rms == 0):
+            raise ValueError(f"Invalid real-warmup carry RMS for {name}: {rms}")
+        # Generate at the fixed storage capacity, then take a prefix. The same
+        # seed now gives nested token activations across T=16 and T=20, keeping
+        # unrelated random routing variation out of the tile-boundary contrast.
+        noise = torch.randn(storage.shape, generator=gen, device=ctrl.device, dtype=torch.float32) * rms
+        target = storage[:total] if token_axis == 0 else storage[:, :total]
+        source = noise[:total] if token_axis == 0 else noise[:, :total]
+        target.copy_(source)
+        observed[name] = float(target.float().square().mean().sqrt().item())
+    return dict(seed=seed, source="independent_normal_matched_to_real_warmup_carry_rms",
+                reference_rms=rms_by_name, observed_rms=observed,
+                stack0_row_variance=float(ctrl._sb_stack_0[:total].float().var(dim=0, unbiased=False).mean().item()))
+
+
 class MarginalRaggedProbe(ZeroOverheadLoop1Probe):
-    """Graph-safe per-request cuts using live marginal batch cost, with no max-k coupling.
+    """Graph-safe per-request cuts with exact bucket and legacy marginal policies.
 
     For linear batch cost F+c*(B+n), globally sort the monotone survival slots,
     evaluate every possible total kept count, then apply tau=c/min_TPOT to each
     request independently. This is exact for the fitted linear cost model; it
-    does not claim to optimize the discontinuous measured bucket curve exactly.
+    The deployment default exact_bucket_tpot instead calls the stable-rank
+    optimizer on the full measured cost table, preserving discontinuous cliffs.
     """
     def __init__(self, hidden_dim: int, draft_k: int = 7, *, rectangular: bool = False):
         super().__init__(hidden_dim, draft_k, tuple(range(draft_k + 1)))
@@ -125,11 +200,28 @@ class MarginalRaggedProbe(ZeroOverheadLoop1Probe):
         self.policy_mode = "marginal_batch_tpot"
         self.register_buffer("batch_fixed_ms", torch.full((5,), 8.0))
         self.register_buffer("batch_c_tok_ms", torch.full((5,), 0.25))
+        self.register_buffer("exact_bucket_tokens", torch.zeros((5, 9), dtype=torch.int64))
+        self.register_buffer("exact_bucket_step_ms", torch.full((5, 9), float("inf")))
+        self._num_buckets = {}
+        for b in (1, 2, 4):
+            if b == 2 and draft_k == 3:
+                continue  # k=3 diagnostic only captures B=4
+            buckets = token_buckets(b, draft_k + 1)
+            self._num_buckets[b] = len(buckets)
+            self.exact_bucket_tokens[b, :len(buckets)] = torch.tensor(buckets)
+            self.exact_bucket_step_ms[b, :len(buckets)] = 8 + 0.25 * torch.tensor(buckets)
 
     def set_batch_costs(self, fit: dict[str, Any]) -> None:
         b = int(fit["batch_size"])
         self.batch_fixed_ms[b] = float(fit["fixed_ms"])
         self.batch_c_tok_ms[b] = float(fit["c_tok_ms"])
+
+    def set_exact_costs(self, costs: dict[str, Any]) -> None:
+        b = int(costs["batch_size"])
+        buckets = token_buckets(b, self.draft_k + 1)
+        values = [costs["total_step_ms_by_total_tokens"][t] for t in buckets]
+        self.exact_bucket_step_ms[b, :len(buckets)].copy_(
+            torch.tensor(values, device=self.exact_bucket_step_ms.device))
 
     def decide_buckets(self, h_loop1_3d: torch.Tensor):
         logits = self.forward_slot_logits(h_loop1_3d)
@@ -137,7 +229,13 @@ class MarginalRaggedProbe(ZeroOverheadLoop1Probe):
         survival = torch.cumprod(prob, dim=-1)
         b, k = survival.shape
         fixed, c = self.batch_fixed_ms[b], self.batch_c_tok_ms[b]
-        if self.policy_mode == "survival_threshold":
+        if self.policy_mode == "exact_bucket_tpot":
+            n = self._num_buckets[b]
+            keep, total = select_ragged_keep_vector(survival, self.exact_bucket_tokens[b, :n],
+                                                    self.exact_bucket_step_ms[b, :n])
+            if not self.rectangular:
+                return keep, total, survival
+        elif self.policy_mode == "survival_threshold":
             keep = (survival >= self.survival_threshold).sum(dim=-1).to(torch.int32)
         elif self.policy_mode == "per_request_bayes":
             cs = torch.cat([torch.zeros_like(survival[:, :1]), survival.cumsum(-1)], dim=-1)
@@ -167,6 +265,9 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
         self.native_fallback_counts: dict[str, int] = {}
         self.capture_audit: list[dict[str, Any]] = []
         self.uniform_ablation = False
+        self.zero_copy_full_counts: dict[str, int] = {}
+        self.collect_warmup_moments = False
+        self.warmup_carry_moments: dict[int, list[dict[str, float]]] = {}
         self._b_metadata: dict[tuple[int, int], tuple[Any, Any]] = {}
         super().__init__(runner, mode="mid_loop_shedding_only", probe=probe,
                          q_a=q_a, capture_batch_sizes=capture_batch_sizes,
@@ -193,6 +294,15 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
                 packed.append(row)
         self._layout_table_cpu = torch.from_numpy(np.stack(packed)).pin_memory()
         self._layout_gpu = torch.empty(self._pack_width, dtype=torch.int32, device=self.device)
+        self._gather_gpu = self._layout_gpu[:mt]
+        self._sconv_seq_gpu = self._layout_gpu[mt:2 * mt]
+        self._sconv_qstart_gpu = self._layout_gpu[2 * mt:3 * mt]
+        self._local_pos_gpu = self._layout_gpu[3 * mt:4 * mt]
+        self._q_drop_gpu = self._layout_gpu[5 * mt:5 * mt + mb]
+        self._qsl_gpu = self._layout_gpu[5 * mt + mb:]
+        self._layout_drop_cpu = [torch.from_numpy(x.q_drop) for x in self._layouts]
+        self._layout_drafts_np = [x.q_pad - 1 for x in self._layouts]
+        self._seq_lens_cpu = torch.empty(mb, dtype=torch.int32)
         self._pad_gpu = torch.empty(mt, dtype=torch.bool, device=self.device)
         self._expanded_gpu = torch.empty(mt, dtype=torch.int64, device=self.device)
         self._positions_tmp = torch.empty_like(self.runner.input_buffers.positions[:mt])
@@ -216,13 +326,13 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
         b, t, mt, mb = len(keep), layout.total_tokens, self._max_t, self._max_b
         self._layout_gpu.copy_(self._layout_table_cpu[index], non_blocking=True)
         pack = self._layout_gpu
-        gather = pack[:t]
-        seq_idx = pack[mt:mt + t]
-        starts = pack[2 * mt:2 * mt + t]
-        local = pack[3 * mt:3 * mt + t]
+        gather = self._gather_gpu[:t]
+        seq_idx = self._sconv_seq_gpu[:t]
+        starts = self._sconv_qstart_gpu[:t]
+        local = self._local_pos_gpu[:t]
         self._pad_gpu[:t].copy_(pack[4 * mt:4 * mt + t])
-        drop = pack[5 * mt:5 * mt + b]
-        qsl = pack[5 * mt + mb:5 * mt + mb + b + 1]
+        drop = self._q_drop_gpu[:b]
+        qsl = self._qsl_gpu[:b + 1]
         r = self.runner
         # Carry buffers are disjoint from Stage-B buffers; token buffers overlap
         # their gathered prefixes and therefore MUST go through dedicated scratch.
@@ -247,16 +357,19 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
             builder.seq_idx_buffer[:t].copy_(seq_idx)
             builder.query_start_buffer[:t].copy_(starts)
         torch.index_select(orig_ib.idx_mapping, 0, seq_idx, out=self._expanded_gpu[:t])
+        torch.sub(orig_ib.seq_lens_cpu_upper_bound[:b], self._layout_drop_cpu[index],
+                  out=self._seq_lens_cpu[:b])
+        self._seq_lens_cpu[:b].clamp_min_(1)
         ib = dataclasses.replace(
             orig_ib, num_scheduled_tokens=layout.q_pad, num_tokens=t,
             num_tokens_after_padding=t, num_reqs_after_padding=b,
             num_draft_tokens=t - b,
-            num_draft_tokens_per_req=(layout.q_pad - 1) if t > b else None,
+            num_draft_tokens_per_req=self._layout_drafts_np[index] if t > b else None,
             query_start_loc=r.input_buffers.query_start_loc[:b + 1],
             query_start_loc_np=layout.query_start_loc,
             cu_num_logits=r.input_buffers.query_start_loc[:b + 1], cu_num_logits_np=layout.query_start_loc,
             seq_lens=r.input_buffers.seq_lens[:b],
-            seq_lens_cpu_upper_bound=(orig_ib.seq_lens_cpu_upper_bound[:b] - torch.from_numpy(layout.q_drop.copy())).clamp_min(1),
+            seq_lens_cpu_upper_bound=self._seq_lens_cpu[:b],
             input_ids=r.input_buffers.input_ids[:t], positions=r.input_buffers.positions[:t],
             is_padding=r.input_buffers.is_padding[:t], logits_indices=self._logits_indices[:t],
             expanded_idx_mapping=self._expanded_gpu[:t], expanded_local_pos=local,
@@ -361,7 +474,6 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
             r.input_buffers.input_ids[:b * self.q_a].copy_(ids)
             r.input_buffers.positions[:b * self.q_a].copy_(positions)
             compact, actual = self.compact_ragged(dummy, layout.keep_k)
-            self._runtime_metadata(compact, dummy=True)
             self.stage_b_graphs[(b, total)].replay()
             valid = torch.from_numpy((~layout.pad_mask).copy()).to(self.device)
             gather = torch.from_numpy(layout.gather_idx.copy()).long().to(self.device)
@@ -379,8 +491,9 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
         orig_graph = r.cudagraph_manager.run_fullgraph
         orig_execute = r.execute_model
         orig_sample = r.sample_tokens
-        ctrl._pending = None
+        ctrl._pending_shed = None
         ctrl._decode_reqs = 0
+        ctrl._active_graph_b = 0
 
         def graph_hook(manager, desc):
             b, q = int(desc.num_reqs or 0), int(desc.uniform_token_count or 0)
@@ -390,45 +503,52 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
                 ctrl.native_fallback_counts[name] = ctrl.native_fallback_counts.get(name, 0) + 1
                 return orig_graph(desc)
             ctrl.stage_a_graphs[key].replay()
+            ctrl._active_graph_b = b
             ctrl._sync_pack_cpu[:b + 1].copy_(ctrl._sync_pack_gpu[:b + 1], non_blocking=False)
             total_active = int(ctrl._sync_pack_cpu[0])
             keep = tuple(int(x) for x in ctrl._sync_pack_cpu[1:b + 1])
             if total_active != sum(1 + k for k in keep):
                 raise RuntimeError("Stage-A total-active packet disagrees with per-request cuts")
-            ctrl._pending = (b, keep)
+            if ctrl.collect_warmup_moments:
+                ctrl._record_warmup_moments(b)
+            if all(k == ctrl.q_a - 1 for k in keep):
+                # A full survivor set needs neither compaction nor masking.
+                # Complete the model output BEFORE native execute builds state.
+                ctrl.full_stage_b_graphs[b].replay()
+                ctrl._record_bucket(b, b * ctrl.q_a)
+                ctrl.zero_copy_full_counts[str(b)] = ctrl.zero_copy_full_counts.get(str(b), 0) + 1
+            else:
+                # A snapped full bucket with any cut still requires -1 masks.
+                ctrl._pending_shed = (b, keep)
             if ctrl._has_aux:
                 return ctrl._out_hidden[:b * q], [x[:b * q] for x in ctrl._out_aux]
             return ctrl._out_hidden[:b * q]
 
         def execute_hook(scheduler_output, *args, **kwargs):
-            ctrl._pending = None
+            ctrl._pending_shed = None
+            ctrl._active_graph_b = 0
             scheduled = scheduler_output.num_scheduled_tokens
             drafts = scheduler_output.scheduled_spec_decode_tokens
             ctrl._decode_reqs = len(scheduled)
             ctrl._allow_two_stage_step = (not scheduler_output.scheduled_new_reqs and bool(scheduled)
                 and all(n == ctrl.q_a and len(drafts.get(rid, ())) == ctrl.q_a - 1 for rid, n in scheduled.items()))
             out = orig_execute(scheduler_output, *args, **kwargs)
-            if ctrl._pending is not None:
-                b, keep = ctrl._pending
-                ctrl._pending = None
+            if ctrl._active_graph_b:
                 st = r.execute_model_state
-                if st is None or st.input_batch.has_prefill or st.input_batch.num_reqs != b:
+                if st is None or st.input_batch.has_prefill or st.input_batch.num_reqs != ctrl._active_graph_b:
                     raise RuntimeError("Ragged graph reached an incompatible/mixed execute state")
+            if ctrl._pending_shed is not None:
+                b, keep = ctrl._pending_shed
+                ctrl._pending_shed = None
+                st = r.execute_model_state
                 compact, layout = ctrl.compact_ragged(st.input_batch, keep)
-                md, slots = ctrl._runtime_metadata(compact)
                 ctrl.stage_b_graphs[(b, layout.total_tokens)].replay()
-                name = f"B{b}_T{layout.total_tokens}"
-                if ctrl.uniform_ablation:
-                    q = int(layout.q_pad[0])
-                    uniform_name = f"B{b}_q{q}"
-                    ctrl.bucket_counts[uniform_name] = ctrl.bucket_counts.get(uniform_name, 0) + 1
-                else:
-                    ctrl.ragged_bucket_counts[name] = ctrl.ragged_bucket_counts.get(name, 0) + 1
-                ctrl.shed_steps_total += 1
-                # DSpark consumes target attention/slot metadata during context-KV
-                # precompute; replace it together with the compact InputBatch.
-                r.execute_model_state = st._replace(input_batch=compact, attn_metadata=md,
-                    slot_mappings_by_layer=slots, hidden_states=ctrl._out_hidden[:layout.total_tokens],
+                ctrl._record_bucket(b, layout.total_tokens)
+                # Inkling2's inherited DFlash.propose ignores the passed target
+                # metadata. Compact qsl, carry and slot buffers are sufficient;
+                # preserve the native state's attention/slot objects unchanged.
+                r.execute_model_state = st._replace(input_batch=compact,
+                    hidden_states=ctrl._out_hidden[:layout.total_tokens],
                     aux_hidden_states=[x[:layout.total_tokens] for x in ctrl._out_aux] if ctrl._has_aux else st.aux_hidden_states)
             return out
 
@@ -445,18 +565,21 @@ class RaggedTwoStageController(InklingTwoStageCUDAGraphController):
         r.cudagraph_manager.run_fullgraph = types.MethodType(graph_hook, r.cudagraph_manager)
         r.execute_model, r.sample_tokens = execute_hook, sample_hook
 
-    def _runtime_metadata(self, compact: Any, *, dummy: bool = False) -> tuple[Any, Any]:
-        from vllm.config.compilation import CUDAGraphMode
-        from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
-        r, b, t = self.runner, compact.num_reqs, compact.num_tokens
-        if dummy:
-            block_tables = r.block_tables.get_dummy_block_tables(b)
-            slots = r.block_tables.get_dummy_slot_mappings(t)
+    def _record_bucket(self, b: int, total: int) -> None:
+        if self.uniform_ablation:
+            name = f"B{b}_q{total // b}"
+            self.bucket_counts[name] = self.bucket_counts.get(name, 0) + 1
         else:
-            block_tables, slots = r.prepare_attn(compact)
-        promised_max_q = min(self.q_a, t - b + 1)
-        metadata_ib = dataclasses.replace(compact, max_query_len=promised_max_q)
-        md = r.model_state.prepare_attn(metadata_ib, CUDAGraphMode.FULL, block_tables,
-                                       slots, r.attn_groups, r.kv_cache_config,
-                                       for_capture=dummy)
-        return md, build_slot_mappings_by_layer(slots, r.kv_cache_config)
+            name = f"B{b}_T{total}"
+            self.ragged_bucket_counts[name] = self.ragged_bucket_counts.get(name, 0) + 1
+        self.shed_steps_total += 1
+
+    def _record_warmup_moments(self, b: int) -> None:
+        records = self.warmup_carry_moments.setdefault(b, [])
+        if len(records) >= 4:
+            return
+        t = b * self.q_a
+        tensors = dict(stack_0=self._carry_stack_0[:t], prelude_partial=self._carry_prelude_partial[:t],
+                       prelude_dests=self._carry_prelude_dests[:, :t], bank=self._carry_bank[:, :t])
+        tensors.update({f"aux_{i}": x[:t] for i, x in enumerate(self._carry_aux_a)})
+        records.append({key: float(x.float().square().mean().sqrt().item()) for key, x in tensors.items()})

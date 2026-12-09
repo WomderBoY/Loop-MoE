@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -20,10 +21,12 @@ from ..phase2.inkling_two_stage_engine import (
     train_zero_overhead_loop1_probe,
 )
 from .inkling_step1 import build_llm_kwargs, compare_token_rows, write_json
-from .ragged_engine import MarginalRaggedProbe, RaggedTwoStageController, fit_marginal_cost, token_buckets
+from .ragged_engine import (MarginalRaggedProbe, RaggedTwoStageController, fit_marginal_cost,
+                            token_buckets, exact_bucket_costs, populate_diverse_stage_b)
 
-GREEDY_MODES = ("ar", "dspark_k4", "dspark_k7", "ragged_shed_k4", "ragged_shed_k7", "uniform_shed_k4")
-MODES = GREEDY_MODES + ("dspark_k4_gumbel", "ragged_shed_k4_gumbel")
+GREEDY_MODES = ("ar", "dspark_k4", "dspark_k7", "ragged_shed_k4", "ragged_shed_k4_cs125", "ragged_shed_k7", "uniform_shed_k4")
+DIAGNOSTIC_MODES = ("dspark_k3_b4_parity", "ragged_shed_k3_b4_parity")
+MODES = GREEDY_MODES + ("dspark_k4_gumbel", "ragged_shed_k4_gumbel") + DIAGNOSTIC_MODES
 PHASES = ("setup", "train_probe", "eval_modes", "summarize")
 
 
@@ -46,7 +49,10 @@ def ragged_llm_kwargs(mode: str, cfg: dict[str, Any], model_path: Path) -> dict[
         raise ValueError("Gumbel quick check currently requires k=4")
     adapted = {**cfg, "phase3_step1a": p}
     # dspark_k4_gumbel uses the exact k4 speculative configuration too.
-    return build_llm_kwargs(base, adapted, model_path)
+    kwargs = build_llm_kwargs(base, adapted, model_path)
+    if "k3" in mode:
+        kwargs["speculative_config"]["num_speculative_tokens_per_batch_size"] = [[1, int(p.get("spec_max_b", 16)), 3]]
+    return kwargs
 
 
 def load_ragged_probe(path: Path, q_a: int, device: Any, *, rectangular: bool = False) -> MarginalRaggedProbe:
@@ -55,7 +61,7 @@ def load_ragged_probe(path: Path, q_a: int, device: Any, *, rectangular: bool = 
     excluded = {"slot_idx_1based", "bucket_keep_k", "bucket_step_cost_ms"}
     learned = {k: v for k, v in ck["state_dict"].items() if k not in excluded}
     missing, unexpected = probe.load_state_dict(learned, strict=False)
-    if unexpected or set(missing) != excluded | {"batch_fixed_ms", "batch_c_tok_ms"}:
+    if unexpected or set(missing) != excluded | {"batch_fixed_ms", "batch_c_tok_ms", "exact_bucket_tokens", "exact_bucket_step_ms"}:
         raise RuntimeError(f"Unexpected probe checkpoint layout: {missing}, {unexpected}")
     return probe.to(device).eval()
 
@@ -82,28 +88,38 @@ def cold_l2_ragged_calibration(ctrl: Any, *, cost_scale: float = 1.0,
         return dict(median_ms=float(np.median(values)), samples_ms=values)
     result = {}
     for b in ctrl.capture_batch_sizes:
+        moments = ctrl.warmup_carry_moments.get(b, [])
+        if len(moments) < 2:
+            raise RuntimeError(f"B={b} diverse calibration requires >=2 real Stage-A warmup samples")
+        rms = {name: float(np.median([row[name] for row in moments])) for name in moments[0]}
         prepare_inputs_to_capture(b, b * ctrl.q_a, r.model_state, r.input_buffers,
                                  r.block_tables, r.attn_groups, r.kv_cache_config,
                                  full_cudagraph=True, max_query_len=ctrl.q_a)
+        # Diverse deterministic embeddings for the Stage-A timing as well.
+        gen = torch.Generator(device=ctrl.device).manual_seed(1701 + b + ctrl.q_a)
+        r.input_buffers.input_ids[:b * ctrl.q_a].random_(1, min(int(r.vocab_size), 32000), generator=gen)
         stage_a = measure(ctrl.stage_a_graphs[(b, ctrl.q_a)])
-        curve = {}
+        curve, activation_stats = {}, {}
         for total in token_buckets(b, ctrl.q_a):
             prepare_inputs_to_capture(b, b * ctrl.q_a, r.model_state, r.input_buffers,
                                      r.block_tables, r.attn_groups, r.kv_cache_config,
                                      full_cudagraph=True, max_query_len=ctrl.q_a)
-            ctrl.stage_a_graphs[(b, ctrl.q_a)].replay()
             dummy = InputBatch.make_dummy(b, b * ctrl.q_a, r.input_buffers, max_query_len=ctrl.q_a)
-            # Deterministic bounded layout for this total; all buffer pointers
-            # and sequence boundaries match the shape being measured.
             layout = next(x for x in ctrl._layouts if len(x.keep_k) == b and x.total_tokens == total)
-            compact, _ = ctrl.compact_ragged(dummy, layout.keep_k)
-            ctrl._runtime_metadata(compact, dummy=True)
+            ctrl.compact_ragged(dummy, layout.keep_k)
+            activation_stats[total] = populate_diverse_stage_b(ctrl, total, rms,
+                                                             seed=19001 + 101 * b + 17 * ctrl.q_a)
             curve[total] = measure(ctrl.stage_b_graphs[(b, total)])
-        fit = fit_marginal_cost(b, ctrl.q_a, stage_a["median_ms"],
-                                {t: v["median_ms"] for t, v in curve.items()},
+        measured = {t: v["median_ms"] for t, v in curve.items()}
+        fit = fit_marginal_cost(b, ctrl.q_a, stage_a["median_ms"], measured,
                                 draft_ms=draft_ms, cost_scale=cost_scale)
-        ctrl.probe.set_batch_costs(fit)
-        result[str(b)] = dict(stage_a=stage_a, stage_b=curve, marginal_fit=fit)
+        exact = exact_bucket_costs(b, ctrl.q_a, stage_a["median_ms"], measured,
+                                   draft_ms=draft_ms, cost_scale=cost_scale)
+        ctrl.probe.set_batch_costs(fit)  # diagnostic/explicit legacy policy only
+        ctrl.probe.set_exact_costs(exact)  # default decision uses this entire curve
+        result[str(b)] = dict(stage_a=stage_a, stage_b=curve, marginal_fit=fit,
+                              exact_costs=exact, activation_stats=activation_stats,
+                              real_warmup_carry_moments=moments)
     torch.cuda.synchronize()
     del flush
     return dict(by_batch=result, flush_mib=256, warmup=3, repeats=15,
@@ -134,7 +150,9 @@ def _timed_batch(llm: Any, ctrl: Any, rows: list[dict[str, Any]], *, b: int, rep
         tokens.append(dict(request_id=f"B{b}:rep{rep}:{row['id']}", source_request_id=row["id"],
                            domain=row["domain"], prompt_len=len(row["prompt_token_ids"]),
                            token_ids=list(map(int, out.outputs[0].token_ids)),
-                           seed=seed + indices[row["id"]] * 17))
+                           seed=seed + indices[row["id"]] * 17, ignore_eos=ignore_eos,
+                           finish_reason=getattr(out.outputs[0], "finish_reason", None),
+                           stop_reason=getattr(out.outputs[0], "stop_reason", None)))
     if len(output) != b:
         raise RuntimeError("Batched generation returned a different request count")
     decode_tokens = sum(max(0, len(row["token_ids"]) - 1) for row in tokens)
@@ -146,6 +164,8 @@ def _timed_batch(llm: Any, ctrl: Any, rows: list[dict[str, Any]], *, b: int, rep
                 total_ms=total_ms, prefill_ms=prefill_ms, decode_ms=decode_ms,
                 decode_tokens=decode_tokens,
                 decode_ms_per_committed_tok=decode_ms / decode_tokens if decode_tokens else None,
+                ignore_eos=ignore_eos, generated_lengths=[len(r["token_ids"]) for r in tokens],
+                finish_reason_counts=dict(Counter(str(r["finish_reason"]) for r in tokens)),
                 ragged_bucket_counts=counts, uniform_bucket_counts=uniform), tokens
 
 
@@ -157,7 +177,8 @@ def run_ragged_worker(mode: str, cfg: dict[str, Any], model_path: Path,
     p, seed = cfg["phase3_step1b"], int(cfg["seed"])
     gumbel, ragged = mode.endswith("_gumbel"), mode.startswith("ragged_")
     uniform = mode.startswith("uniform_")
-    q_a = 5 if "k4" in mode else 8
+    diagnostic = mode in DIAGNOSTIC_MODES
+    q_a = int(re.search(r"k([347])", mode).group(1)) + 1 if mode != "ar" else 8
     temperature = float(p.get("gumbel_temperature", 0.6)) if gumbel else 0.0
     llm = LLM(**ragged_llm_kwargs(mode, cfg, model_path))
     runner, tokenizer = extract_model_runner(llm), llm.get_tokenizer()
@@ -168,16 +189,16 @@ def run_ragged_worker(mode: str, cfg: dict[str, Any], model_path: Path,
         if runner.sampler.use_flashinfer:
             raise RuntimeError("Gumbel quick check must use the exact native sampler")
     encoded = [{**row, "prompt_token_ids": format_prompt_for_inkling(tokenizer, row, vocab_size=runner.vocab_size)} for row in prompts]
-    if gumbel:
-        encoded = encoded[:int(p.get("gumbel_prompts", 8))]
-    batches = tuple(p.get("batch_sizes", [2, 4]))
+    if gumbel or diagnostic:
+        encoded = encoded[:int(p.get("diagnostic_prompts", 8) if diagnostic else p.get("gumbel_prompts", 8))]
+    batches = (4,) if diagnostic else tuple(p.get("batch_sizes", [2, 4]))
     if any(len(encoded) % b for b in batches):
         raise ValueError("Prompt count must be divisible by each tested batch size")
     probe = load_ragged_probe(probe_path, q_a, runner.device) if ragged or uniform else None
     if probe is not None:
         # Python policy branches are frozen during capture. Choose the branch
         # before capture; live calibration subsequently updates only its buffers.
-        probe.policy_mode = p.get("probe_policy_mode", "marginal_batch_tpot")
+        probe.policy_mode = p.get("probe_policy_mode", "exact_bucket_tpot")
         if p.get("survival_threshold") is not None:
             probe.policy_mode = "survival_threshold"
             probe.survival_threshold.fill_(float(p["survival_threshold"]))
@@ -187,31 +208,43 @@ def run_ragged_worker(mode: str, cfg: dict[str, Any], model_path: Path,
         # the rectangular ablation retain its full-width A/B storage but replace
         # the controller only after calibration (see below).
         ctrl = RaggedTwoStageController(runner, probe=probe, q_a=q_a, capture_batch_sizes=batches)
-        live = cold_l2_ragged_calibration(ctrl, cost_scale=float(p.get("cost_scale", 1.0)),
-                                          draft_ms=float(p.get("draft_ms", 2.74)))
-        if uniform:
-            # The uniform ablation uses the SAME independent keep lengths and
-            # calibrated marginal costs; only the rectangular graph choice changes.
-            ctrl.enable_uniform_ablation()
+        ctrl.collect_warmup_moments = True
     else:
         ctrl = InklingTwoStageCUDAGraphController(runner, mode=mode, capture_batch_sizes=())
     # Warm every B before timing; all requests retain identical seeds per mode.
     for b in batches:
-        for _ in range(2):
-            llm.generate([{"prompt_token_ids": row["prompt_token_ids"]} for row in encoded[:b]],
+        for repeat in range(2):
+            llm.generate([{"prompt_token_ids": row["prompt_token_ids"]} for row in encoded[repeat * b:(repeat + 1) * b]],
                          SamplingParams(temperature=temperature, max_tokens=24, ignore_eos=True, seed=seed, logprobs=None),
                          use_tqdm=False)
+    if ragged or uniform:
+        ctrl.collect_warmup_moments = False
+        cost_scale = 1.25 if mode.endswith("_cs125") else float(p.get("cost_scale", 1.0))
+        live = cold_l2_ragged_calibration(ctrl, cost_scale=cost_scale,
+                                         draft_ms=float(p.get("draft_ms", 2.74)))
+        if uniform:
+            ctrl.enable_uniform_ablation()
+        # Finish warmup AFTER calibration, so all live costs and metadata are
+        # in their actual timing configuration, including the uniform ablation.
+        for b in batches:
+            llm.generate([{"prompt_token_ids": row["prompt_token_ids"]} for row in encoded[:b]],
+                SamplingParams(temperature=temperature, max_tokens=24, ignore_eos=True, seed=seed, logprobs=None), use_tqdm=False)
     ctrl.bucket_counts = {q: 0 for q in ctrl.q_b_buckets}
     ctrl.shed_steps_total = 0
     if ragged or uniform:
         ctrl.ragged_bucket_counts.clear()
         ctrl.native_fallback_counts.clear()
+        ctrl.zero_copy_full_counts.clear()
+    im_end = tokenizer.convert_tokens_to_ids("<|im_end|>") if hasattr(tokenizer, "convert_tokens_to_ids") else None
     result = dict(mode=mode, llm_kwargs=ragged_llm_kwargs(mode, cfg, model_path), regimes={},
                   live_cold_l2_calib=live, ragged_parity_max_diff=getattr(ctrl, "ragged_parity_max_diff", None),
                   ragged_parity_by_case=getattr(ctrl, "ragged_parity_by_case", {}),
+                  eos_diagnostics=dict(tokenizer_eos_token_id=getattr(tokenizer, "eos_token_id", None),
+                      im_end_token_id=im_end, stop_token_ids_override=None,
+                      policy="native_vllm_generation_config_unchanged"),
                   capture_audit=getattr(ctrl, "capture_audit", []))
     indices = {row["id"]: i for i, row in enumerate(encoded)}
-    repeats = int(p.get("gumbel_repeats", 1) if gumbel else p.get("batch_repeats", 2))
+    repeats = int(p.get("diagnostic_repeats", 1) if diagnostic else (p.get("gumbel_repeats", 1) if gumbel else p.get("batch_repeats", 2)))
     for fixed in (False, True):
         regime = "fixed" if fixed else "eos"
         result["regimes"][regime] = {}
@@ -228,6 +261,7 @@ def run_ragged_worker(mode: str, cfg: dict[str, Any], model_path: Path,
             write_json(out_json, result)  # retain partial/negative results
     result["ragged_bucket_counts"] = getattr(ctrl, "ragged_bucket_counts", {})
     result["native_fallback_counts"] = getattr(ctrl, "native_fallback_counts", {})
+    result["zero_copy_full_counts"] = getattr(ctrl, "zero_copy_full_counts", {})
     write_json(out_json, result)
     if ragged or uniform:
         live_counts = ctrl.ragged_bucket_counts if ragged else ctrl.bucket_counts
@@ -249,26 +283,39 @@ def aggregate_batches(payload: dict[str, Any], b: int, q_a: int | None = None) -
     active_steps = sum(n for key, n in buckets.items() if key.startswith(f"B{b}_"))
     interior = sum(n for key, n in buckets.items() if key.startswith(f"B{b}_") and int(key.split("_T")[1]) < b * q_a) if q_a else 0
     steps = sum(buckets.values())
+    lengths = [len(row["token_ids"]) for row in payload.get("token_rows", [])]
+    finish = Counter(str(row.get("finish_reason")) for row in payload.get("token_rows", []))
+    stop_reasons = Counter(str(row.get("stop_reason")) for row in payload.get("token_rows", []))
+    ignore_values = sorted({bool(row["ignore_eos"]) for row in rows if "ignore_eos" in row})
     return dict(decode_ms=ms, decode_tokens=tokens, decode_ms_per_committed_tok=ms / tokens if tokens else None,
                 decode_throughput_tok_s=1000.0 * tokens / ms if ms else None,
                 ragged_bucket_counts=dict(buckets), bucket_distribution={k: n / steps for k, n in buckets.items()} if steps else {},
                 uniform_bucket_counts=dict(uniform), target_batch_ragged_steps=active_steps,
+                ignore_eos_values=ignore_values, finish_reason_counts=dict(finish),
+                stop_reason_counts=dict(stop_reasons),
+                generated_length_distribution=dict(Counter(lengths)),
+                generated_length_min=min(lengths) if lengths else None,
+                generated_length_max=max(lengths) if lengths else None,
+                generated_length_mean=float(np.mean(lengths)) if lengths else None,
                 target_batch_interior_steps=interior, interior_bucket_gate=bool(interior))
 
 
 def summarize_ragged(payloads: dict[str, Any]) -> dict[str, Any]:
-    summary = dict(regimes={}, gumbel={}, calibration={}, startup_checks={})
+    summary = dict(regimes={}, gumbel={}, calibration={}, startup_checks={}, tile_diagnostic={}, eos_diagnostics={})
     for regime in ("eos", "fixed"):
         summary["regimes"][regime] = {}
         for b in (2, 4):
             key = str(b)
             modes = {m: aggregate_batches(p["regimes"][regime][key], b,
-                       5 if "k4" in m else 8) for m, p in payloads.items() if not m.endswith("_gumbel")}
-            rows = {m: p["regimes"][regime][key]["token_rows"] for m, p in payloads.items() if not m.endswith("_gumbel")}
+                       5 if "k4" in m else 8) for m, p in payloads.items()
+                     if not m.endswith("_gumbel") and m not in DIAGNOSTIC_MODES}
+            rows = {m: p["regimes"][regime][key]["token_rows"] for m, p in payloads.items()
+                    if not m.endswith("_gumbel") and m not in DIAGNOSTIC_MODES}
             parity = {}
-            for ours, ref in (("ragged_shed_k4", "dspark_k4"), ("ragged_shed_k7", "dspark_k7"),
-                              ("uniform_shed_k4", "dspark_k4"), ("dspark_k4", "ar"), ("dspark_k7", "ar"),
-                              ("ragged_shed_k4", "ar"), ("ragged_shed_k7", "ar")):
+            pairs = [(m, "dspark_k4" if "k4" in m else "dspark_k7") for m in rows
+                     if m.startswith(("ragged_", "uniform_"))]
+            pairs += [(m, "ar") for m in rows if m != "ar"]
+            for ours, ref in pairs:
                 if ours in rows:
                     parity[ours + "_vs_" + ref] = compare_token_rows(rows[ref], rows[ours])
             for mode, value in modes.items():
@@ -278,7 +325,7 @@ def summarize_ragged(payloads: dict[str, Any]) -> dict[str, Any]:
                     value["speedup_vs_" + ref] = base / own if base and own else None
                     value["gain_vs_" + ref + "_pct"] = 100.0 * (base / own - 1) if base and own else None
                 if mode.startswith("ragged_"):
-                    comparison = mode + "_vs_dspark_" + mode.split("_")[-1]
+                    comparison = mode + "_vs_dspark_" + ("k4" if "k4" in mode else "k7")
                     exact = parity[comparison]["exact_prompt_match_rate"] == 1.0 and parity[comparison]["exact_token_match_rate"] == 1.0
                     value["hard_acceptance_gate"] = bool(exact and value["interior_bucket_gate"]
                         and (value["gain_vs_dspark_k4_pct"] or 0) > 0 and (value["gain_vs_dspark_k7_pct"] or 0) > 0)
@@ -286,12 +333,22 @@ def summarize_ragged(payloads: dict[str, Any]) -> dict[str, Any]:
             ar = payloads["dspark_k4_gumbel"]["regimes"][regime][key]["token_rows"]
             ours = payloads["ragged_shed_k4_gumbel"]["regimes"][regime][key]["token_rows"]
             summary["gumbel"].setdefault(regime, {})[key] = compare_token_rows(ar, ours)
+        if all(mode in payloads for mode in DIAGNOSTIC_MODES):
+            baseline, ours = DIAGNOSTIC_MODES
+            d = {m: payloads[m]["regimes"][regime]["4"] for m in DIAGNOSTIC_MODES}
+            summary["tile_diagnostic"][regime] = dict(
+                batch_size=4, draft_k=3, q_a=4, max_decode_tokens_in_step=16,
+                parity=compare_token_rows(d[baseline]["token_rows"], d[ours]["token_rows"]),
+                modes={m: aggregate_batches(data, 4, 4) for m, data in d.items()},
+                interpretation="below-tile-boundary control; supports or falsifies a hardware-shape hypothesis, not standalone causation")
     for mode, p in payloads.items():
+        summary["eos_diagnostics"][mode] = p.get("eos_diagnostics", {})
         if p.get("live_cold_l2_calib"):
             summary["calibration"][mode] = p["live_cold_l2_calib"]
             summary["startup_checks"][mode] = dict(ragged_parity_max_diff=p["ragged_parity_max_diff"],
                 ragged_parity_by_case=p["ragged_parity_by_case"], capture_audit=p["capture_audit"],
                 native_fallback_counts=p.get("native_fallback_counts", {}))
+            summary["startup_checks"][mode]["zero_copy_full_counts"] = p.get("zero_copy_full_counts", {})
     return summary
 
 
@@ -310,6 +367,13 @@ def ragged_headlines(summary: dict[str, Any]) -> dict[str, Any]:
             result[f"b{b}_ragged_k{k}_accepted"] = int(m["hard_acceptance_gate"])
         for label, regime in (("eos", "eos"), ("fixed", "fixed")):
             result[f"b{b}_gumbel_parity_{label}"] = summary["gumbel"][regime][str(b)]["exact_prompt_match_rate"]
+        cs = row["modes"].get("ragged_shed_k4_cs125")
+        if cs:
+            result[f"b{b}_cs125_gain_vs_k4_pct"] = cs["gain_vs_dspark_k4_pct"]
+            result[f"b{b}_cs125_parity"] = row["parity"]["ragged_shed_k4_cs125_vs_dspark_k4"]["exact_prompt_match_rate"]
+    if summary.get("tile_diagnostic"):
+        for regime in ("eos", "fixed"):
+            result[f"b4_k3_parity_{regime}"] = summary["tile_diagnostic"][regime]["parity"]["exact_prompt_match_rate"]
     return {key: value for key, value in result.items() if value is not None}
 
 
@@ -321,9 +385,12 @@ def compact_log_summary(summary: dict[str, Any]) -> dict[str, Any]:
         for b, curve in value["by_batch"].items():
             calibration[mode][b] = dict(stage_a_ms=curve["stage_a"]["median_ms"],
                 stage_b_ms_by_total_tokens={t: entry["median_ms"] for t, entry in curve["stage_b"].items()},
-                marginal_fit=curve["marginal_fit"])
+                marginal_fit=curve["marginal_fit"], exact_costs=curve.get("exact_costs"),
+                activation_stats=curve.get("activation_stats"),
+                real_warmup_carry_moments=curve.get("real_warmup_carry_moments"))
     return dict(regimes=summary["regimes"], gumbel=summary["gumbel"],
-                calibration=calibration, startup_checks=summary["startup_checks"])
+                calibration=calibration, startup_checks=summary["startup_checks"],
+                tile_diagnostic=summary.get("tile_diagnostic", {}), eos_diagnostics=summary.get("eos_diagnostics", {}))
 
 
 def run_phase3_step1b_ragged(cfg: dict[str, Any], model_path: Path, out_dir: Path) -> dict[str, Any]:

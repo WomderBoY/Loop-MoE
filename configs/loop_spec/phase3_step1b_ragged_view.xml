@@ -1,35 +1,42 @@
+<signal name="b2_cs125_gain_vs_k4_pct" label="B=2 exact cost scale 1.25 gain vs k4" unit="%" digits="3" better="higher" />
+<signal name="b2_cs125_parity" label="B=2 scale 1.25 exact parity" digits="3" better="higher" />
+<signal name="b4_cs125_gain_vs_k4_pct" label="B=4 exact cost scale 1.25 gain vs k4" unit="%" digits="3" better="higher" />
+<signal name="b4_cs125_parity" label="B=4 scale 1.25 exact parity" digits="3" better="higher" />
+<signal name="b4_k3_parity_eos" label="B=4 k3 below-tile parity eos" digits="3" better="higher" />
+<signal name="b4_k3_parity_fixed" label="B=4 k3 below-tile parity fixed" digits="3" better="higher" />
 <signal name="b2_ragged_k4_ms" label="B=2 ragged k=4 TPOT" unit="ms/tok" digits="3" better="lower" />
 <signal name="b2_ragged_k4_gain_vs_k4_pct" label="B=2 ragged k=4 gain vs k=4" unit="%" digits="3" better="higher" />
 <signal name="b2_ragged_k4_gain_vs_k7_pct" label="B=2 ragged k=4 gain vs k=7" unit="%" digits="3" better="higher" />
-<signal name="b2_parity_ragged_k4" label="B=2 ragged k=4 exact parity" unit="" digits="3" better="higher" />
-<signal name="b2_ragged_k4_interior_steps" label="B=2 ragged k=4 interior steps" unit="" digits="3" better="higher" />
-<signal name="b2_ragged_k4_accepted" label="B=2 ragged k=4 hard acceptance" unit="" digits="3" better="higher" />
+<signal name="b2_parity_ragged_k4" label="B=2 ragged k=4 exact parity" digits="3" better="higher" />
+<signal name="b2_ragged_k4_interior_steps" label="B=2 ragged k=4 interior steps" digits="3" better="higher" />
+<signal name="b2_ragged_k4_accepted" label="B=2 ragged k=4 hard acceptance" digits="3" better="higher" />
 <signal name="b2_ragged_k7_ms" label="B=2 ragged k=7 TPOT" unit="ms/tok" digits="3" better="lower" />
 <signal name="b2_ragged_k7_gain_vs_k4_pct" label="B=2 ragged k=7 gain vs k=4" unit="%" digits="3" better="higher" />
 <signal name="b2_ragged_k7_gain_vs_k7_pct" label="B=2 ragged k=7 gain vs k=7" unit="%" digits="3" better="higher" />
-<signal name="b2_parity_ragged_k7" label="B=2 ragged k=7 exact parity" unit="" digits="3" better="higher" />
-<signal name="b2_ragged_k7_interior_steps" label="B=2 ragged k=7 interior steps" unit="" digits="3" better="higher" />
-<signal name="b2_ragged_k7_accepted" label="B=2 ragged k=7 hard acceptance" unit="" digits="3" better="higher" />
+<signal name="b2_parity_ragged_k7" label="B=2 ragged k=7 exact parity" digits="3" better="higher" />
+<signal name="b2_ragged_k7_interior_steps" label="B=2 ragged k=7 interior steps" digits="3" better="higher" />
+<signal name="b2_ragged_k7_accepted" label="B=2 ragged k=7 hard acceptance" digits="3" better="higher" />
 <signal name="b2_gumbel_parity_eos" label="B=2 Gumbel parity eos" digits="3" better="higher" />
 <signal name="b2_gumbel_parity_fixed" label="B=2 Gumbel parity fixed" digits="3" better="higher" />
 <signal name="b4_ragged_k4_ms" label="B=4 ragged k=4 TPOT" unit="ms/tok" digits="3" better="lower" />
 <signal name="b4_ragged_k4_gain_vs_k4_pct" label="B=4 ragged k=4 gain vs k=4" unit="%" digits="3" better="higher" />
 <signal name="b4_ragged_k4_gain_vs_k7_pct" label="B=4 ragged k=4 gain vs k=7" unit="%" digits="3" better="higher" />
-<signal name="b4_parity_ragged_k4" label="B=4 ragged k=4 exact parity" unit="" digits="3" better="higher" />
-<signal name="b4_ragged_k4_interior_steps" label="B=4 ragged k=4 interior steps" unit="" digits="3" better="higher" />
-<signal name="b4_ragged_k4_accepted" label="B=4 ragged k=4 hard acceptance" unit="" digits="3" better="higher" />
+<signal name="b4_parity_ragged_k4" label="B=4 ragged k=4 exact parity" digits="3" better="higher" />
+<signal name="b4_ragged_k4_interior_steps" label="B=4 ragged k=4 interior steps" digits="3" better="higher" />
+<signal name="b4_ragged_k4_accepted" label="B=4 ragged k=4 hard acceptance" digits="3" better="higher" />
 <signal name="b4_ragged_k7_ms" label="B=4 ragged k=7 TPOT" unit="ms/tok" digits="3" better="lower" />
 <signal name="b4_ragged_k7_gain_vs_k4_pct" label="B=4 ragged k=7 gain vs k=4" unit="%" digits="3" better="higher" />
 <signal name="b4_ragged_k7_gain_vs_k7_pct" label="B=4 ragged k=7 gain vs k=7" unit="%" digits="3" better="higher" />
-<signal name="b4_parity_ragged_k7" label="B=4 ragged k=7 exact parity" unit="" digits="3" better="higher" />
-<signal name="b4_ragged_k7_interior_steps" label="B=4 ragged k=7 interior steps" unit="" digits="3" better="higher" />
-<signal name="b4_ragged_k7_accepted" label="B=4 ragged k=7 hard acceptance" unit="" digits="3" better="higher" />
+<signal name="b4_parity_ragged_k7" label="B=4 ragged k=7 exact parity" digits="3" better="higher" />
+<signal name="b4_ragged_k7_interior_steps" label="B=4 ragged k=7 interior steps" digits="3" better="higher" />
+<signal name="b4_ragged_k7_accepted" label="B=4 ragged k=7 hard acceptance" digits="3" better="higher" />
 <signal name="b4_gumbel_parity_eos" label="B=4 Gumbel parity eos" digits="3" better="higher" />
 <signal name="b4_gumbel_parity_fixed" label="B=4 Gumbel parity fixed" digits="3" better="higher" />
 <signal name="worker_b4_decode_ms" label="Current mode B=4 decode TPOT" unit="ms/tok" digits="3" better="lower" />
 <signal name="probe_clean_auroc" label="Probe held-out clean AUROC" digits="3" better="higher" />
-<view headline="b4_ragged_k4_gain_vs_k4_pct worker_b4_decode_ms">
+<view headline="b4_ragged_k4_gain_vs_k4_pct worker_b4_decode_ms probe_clean_auroc">
   <stats of="b2_ragged_k4_ms b2_ragged_k4_gain_vs_k4_pct b2_ragged_k4_gain_vs_k7_pct b2_parity_ragged_k4 b2_ragged_k4_interior_steps b2_ragged_k4_accepted b2_ragged_k7_ms b2_ragged_k7_gain_vs_k4_pct b2_ragged_k7_gain_vs_k7_pct b2_parity_ragged_k7 b2_ragged_k7_interior_steps b2_ragged_k7_accepted b2_gumbel_parity_eos b2_gumbel_parity_fixed" />
   <stats of="b4_ragged_k4_ms b4_ragged_k4_gain_vs_k4_pct b4_ragged_k4_gain_vs_k7_pct b4_parity_ragged_k4 b4_ragged_k4_interior_steps b4_ragged_k4_accepted b4_ragged_k7_ms b4_ragged_k7_gain_vs_k4_pct b4_ragged_k7_gain_vs_k7_pct b4_parity_ragged_k7 b4_ragged_k7_interior_steps b4_ragged_k7_accepted b4_gumbel_parity_eos b4_gumbel_parity_fixed" />
+  <stats of="b2_cs125_gain_vs_k4_pct b2_cs125_parity b4_cs125_gain_vs_k4_pct b4_cs125_parity b4_k3_parity_eos b4_k3_parity_fixed" />
   <chart phase="eval_modes" title="B=4 mode decode TPOT" y="worker_b4_decode_ms" ghost="false" />
 </view>

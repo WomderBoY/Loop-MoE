@@ -90,9 +90,11 @@
     "batch_repeats": 2,
     "gumbel_prompts": 8,
     "gumbel_repeats": 1,
-    "probe_policy_mode": "marginal_batch_tpot",
+    "probe_policy_mode": "exact_bucket_tpot",
     "cost_scale": 1.0,
     "survival_threshold": null,
-    "draft_ms": 2.74
+    "draft_ms": 2.74,
+    "diagnostic_prompts": 8,
+    "diagnostic_repeats": 1
   }
 }
