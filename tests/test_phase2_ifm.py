@@ -224,7 +224,6 @@ class Phase2IFMTests(unittest.TestCase):
         for path_str in (
             "configs/loop_spec/phase2_ifm_ouro.json",
             "configs/loop_spec/phase2_ifm_huginn.json",
-            "configs/experiment.json",
         ):
             cfg = load_cfg(path_str)
             self.assertEqual(cfg["stage"], "phase2_ifm")
@@ -234,6 +233,10 @@ class Phase2IFMTests(unittest.TestCase):
             for k in p2["joint_draft_budgets"]:
                 self.assertLessEqual(int(k), int(p2["draft_k"]))
             self.assertEqual(int(p2["hw_flush_mib"]), 256)
+
+        # Active experiment.json must always load cleanly and forbid verification_early_exit
+        exp_cfg = load_cfg("configs/experiment.json")
+        self.assertFalse(exp_cfg["verification_early_exit"])
 
         # Huginn natively uses draft_k=8 and evaluates both Loop 1 & Loop 2
         hcfg = load_cfg("configs/loop_spec/phase2_ifm_huginn.json")
