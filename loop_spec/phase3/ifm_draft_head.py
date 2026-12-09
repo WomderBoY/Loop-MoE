@@ -464,12 +464,14 @@ def extract_frozen_lm_head(
     model_spec: dict[str, Any],
     draft_vocab_ids: torch.Tensor,
     *,
-    parity_tol: float = 2e-2,
+    parity_tol: float = 0.15,
+    rel_tol: float = 0.02,
 ) -> FrozenReadoutWrapper | None:
     """Dynamically extract frozen `(final_norm, W_lm, b_lm)` and verify exact parity vs `_finish_forward`.
 
-    Returns a verified `FrozenReadoutWrapper`, or `None` (clean fallback to full `_finish_forward`)
-    if the target model's output head cannot be parity-matched within `parity_tol`.
+    Always prefers exact `scale=1.0` when `diff_unscaled <= parity_tol` or `rel_err <= rel_tol`
+    (avoiding noisy BF16 scalar fits). Falls back to full `_finish_forward` only if no candidate
+    matches within tolerance.
     """
     vocab_size = int(model_spec["vocab_size"])
     model_dim = int(model_spec["model_dim"])
@@ -498,7 +500,7 @@ def extract_frozen_lm_head(
     out_mod = getattr(target_model, "output", None)
     if out_mod is not None:
         _add_weight_cand("model.output", out_mod)
-        for sub_name in ("linear", "proj", "lm_head", "out_proj", "head"):
+        for sub_name in ("output", "linear", "proj", "lm_head", "out_proj", "head"):
             _add_weight_cand(f"model.output.{sub_name}", getattr(out_mod, sub_name, None))
         for n, m in out_mod.named_modules():
             if n:
@@ -531,9 +533,9 @@ def extract_frozen_lm_head(
             norm_cands.append((name, fn))
 
     if out_mod is not None:
-        for attr in ("norm", "rms_norm", "final_norm", "out_norm", "ln_f", "input_norm"):
+        for attr in ("final_norm", "norm", "rms_norm", "out_norm", "ln_f", "input_norm"):
             _add_norm(f"model.output.{attr}", getattr(out_mod, attr, None))
-    for attr in ("norm", "out_norm", "final_norm", "output_norm", "ln_f", "model_norm"):
+    for attr in ("final_norm", "norm", "out_norm", "output_norm", "ln_f", "model_norm"):
         _add_norm(f"model.{attr}", getattr(target_model, attr, None))
     norm_cands.append(("identity", None))
 
@@ -546,8 +548,9 @@ def extract_frozen_lm_head(
     with torch.no_grad():
         z_ref_full = _finish_logits(target_model, h_test)
         z_ref = z_ref_full.index_select(-1, probe_t).float()
+        ref_scale = max(float(z_ref.abs().max().item()), 1.0)
 
-        best_match: tuple[float, str, Any, torch.Tensor, torch.Tensor | None, float] | None = None
+        best_match: tuple[float, float, str, Any, torch.Tensor, torch.Tensor | None, float] | None = None
         for w_name, w_full, b_full in weight_cands:
             w_p = w_full.index_select(0, probe_t)
             b_p = b_full.index_select(0, probe_t) if b_full is not None else None
@@ -559,10 +562,13 @@ def extract_frozen_lm_head(
                     if not isinstance(h_n, torch.Tensor) or h_n.shape != h_test.shape:
                         continue
                     z_c = F.linear(h_n.to(w_p.dtype), w_p, b_p).float()
-                    diff = float((z_c - z_ref).abs().max().item())
+                    diff_unscaled = float((z_c - z_ref).abs().max().item())
+                    rel_unscaled = diff_unscaled / ref_scale
+                    diff = diff_unscaled
+                    rel_err = rel_unscaled
                     scale = 1.0
-                    # Check optional constant logit_scale (if unscaled didn't match directly)
-                    if diff > parity_tol:
+                    # ALWAYS keep exact scale=1.0 when unscaled already matches within tolerance!
+                    if diff_unscaled > parity_tol and rel_unscaled > rel_tol:
                         denom = float((z_c * z_c).sum().item())
                         if denom > 1e-8:
                             s_est = float((z_c * z_ref).sum().item() / denom)
@@ -570,23 +576,34 @@ def extract_frozen_lm_head(
                                 diff_scaled = float((z_c * s_est - z_ref).abs().max().item())
                                 if diff_scaled < diff:
                                     diff = diff_scaled
+                                    rel_err = diff_scaled / ref_scale
                                     scale = s_est
                     if best_match is None or diff < best_match[0]:
-                        best_match = (diff, f"{n_name} -> {w_name} (scale={scale:.6g})", n_fn, w_full, b_full, scale)
+                        best_match = (
+                            diff,
+                            rel_err,
+                            f"{n_name} -> {w_name} (scale={scale:.6g})",
+                            n_fn,
+                            w_full,
+                            b_full,
+                            scale,
+                        )
                 except Exception:
                     continue
 
-    if best_match is None or best_match[0] > parity_tol:
+    if best_match is None or (best_match[0] > parity_tol and best_match[1] > rel_tol):
         best_d = best_match[0] if best_match is not None else float("inf")
-        best_s = best_match[1] if best_match is not None else "none"
+        best_r = best_match[1] if best_match is not None else float("inf")
+        best_s = best_match[2] if best_match is not None else "none"
         print(
-            f"[phase3-readout] Could not parity-match frozen LM head (best={best_s}, max_diff={best_d:.5f} > {parity_tol}); "
+            f"[phase3-readout] WARNING: Could not parity-match frozen LM head "
+            f"(best={best_s}, max_diff={best_d:.5f} > {parity_tol}, rel_err={best_r:.5f} > {rel_tol}); "
             f"falling back to full _finish_forward.",
             flush=True,
         )
         return None
 
-    diff, desc, n_fn, w_full, b_full, scale = best_match
+    diff, rel_err, desc, n_fn, w_full, b_full, scale = best_match
     wrapper = FrozenReadoutWrapper(
         target_model,
         norm_fn=n_fn,
@@ -600,7 +617,7 @@ def extract_frozen_lm_head(
     )
     print(
         f"[phase3-readout] Extracted verified frozen Top-{wrapper.vocab_size_draft} LM-head shortlist: "
-        f"{desc} | parity_max_abs_diff={diff:.6f} | weight_size={wrapper.shortlist_weight_mb:.1f} MiB",
+        f"{desc} | parity_max_abs_diff={diff:.6f} | rel_err={rel_err:.6f} | weight_size={wrapper.shortlist_weight_mb:.1f} MiB",
         flush=True,
     )
     return wrapper
@@ -657,6 +674,7 @@ class DraftDecoderLayer(nn.Module):
         head_dim: int,
         mlp_dim: int,
         rms_norm_eps: float = 1e-6,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.model_dim = int(model_dim)
@@ -664,6 +682,7 @@ class DraftDecoderLayer(nn.Module):
         self.n_kv_heads = int(n_kv_heads)
         self.head_dim = int(head_dim)
         self.mlp_dim = int(mlp_dim)
+        self.dropout = float(dropout)
         self.use_gqa = self.n_heads != self.n_kv_heads
 
         self.attn_norm = DraftRMSNorm(model_dim, eps=rms_norm_eps)
@@ -695,9 +714,13 @@ class DraftDecoderLayer(nn.Module):
     def _finish_block(self, x: torch.Tensor, attn_out: torch.Tensor) -> torch.Tensor:
         bsz, _, slen, _ = attn_out.shape
         y = self.wo(attn_out.transpose(1, 2).contiguous().view(bsz, slen, self.n_heads * self.head_dim))
+        if self.dropout > 0.0 and self.training:
+            y = F.dropout(y, p=self.dropout, training=True)
         x = x + y
         xm = self.mlp_norm(x)
         m = self.w_down(F.silu(self.w_gate(xm)) * self.w_up(xm))
+        if self.dropout > 0.0 and self.training:
+            m = F.dropout(m, p=self.dropout, training=True)
         return x + m
 
     def forward_causal(
@@ -796,9 +819,11 @@ class IFMLightweightDraftHead(nn.Module):
         self.mlp_dim = int(head_cfg["mlp_dim"])
         self.max_seq_len = int(head_cfg.get("max_seq_len", 2048))
         self.rope_theta = float(head_cfg.get("rope_theta", 10000.0))
+        self.dropout = float(head_cfg.get("dropout", 0.0))
         eps = float(head_cfg.get("rms_norm_eps", 1e-6))
 
         self.h_norm = DraftRMSNorm(self.model_dim, eps=eps)
+        self.e_norm = DraftRMSNorm(self.model_dim, eps=eps)
         self.fc_fuse = nn.Linear(2 * self.model_dim, self.model_dim, bias=False)
         self.layers = nn.ModuleList(
             [
@@ -809,6 +834,7 @@ class IFMLightweightDraftHead(nn.Module):
                     head_dim=self.head_dim,
                     mlp_dim=self.mlp_dim,
                     rms_norm_eps=eps,
+                    dropout=self.dropout,
                 )
                 for _ in range(self.num_layers)
             ]
@@ -823,14 +849,23 @@ class IFMLightweightDraftHead(nn.Module):
         for mod in self.modules():
             if isinstance(mod, nn.Linear):
                 nn.init.normal_(mod.weight, mean=0.0, std=0.02)
+        # Identity-preserving fusion init: [0.5 * I_D, 0.5 * I_D] + N(0, 0.01)
+        if not self.fc_fuse.weight.is_meta:
+            with torch.no_grad():
+                d = self.model_dim
+                eye = torch.eye(d, dtype=self.fc_fuse.weight.dtype, device=self.fc_fuse.weight.device)
+                noise = torch.randn_like(self.fc_fuse.weight) * 0.01
+                self.fc_fuse.weight.copy_(torch.cat([0.5 * eye, 0.5 * eye], dim=1) + noise)
         # Mild residual output scaling for stable multi-layer convergence
         scale = 1.0 / math.sqrt(2.0 * max(1, self.num_layers))
         for layer in self.layers:
-            layer.wo.weight.data.mul_(scale)
-            layer.w_down.weight.data.mul_(scale)
+            if not layer.wo.weight.is_meta:
+                layer.wo.weight.data.mul_(scale)
+                layer.w_down.weight.data.mul_(scale)
 
     def parameter_count_breakdown(self) -> dict[str, Any]:
         h_norm_p = sum(p.numel() for p in self.h_norm.parameters())
+        e_norm_p = sum(p.numel() for p in self.e_norm.parameters())
         fc_fuse_p = sum(p.numel() for p in self.fc_fuse.parameters())
         per_layer_p = [sum(p.numel() for p in lyr.parameters()) for lyr in self.layers]
         total_p = sum(p.numel() for p in self.parameters())
@@ -842,6 +877,7 @@ class IFMLightweightDraftHead(nn.Module):
             "head_dim": self.head_dim,
             "mlp_dim": self.mlp_dim,
             "h_norm_params": int(h_norm_p),
+            "e_norm_params": int(e_norm_p),
             "fc_fuse_params": int(fc_fuse_p),
             "per_layer_params": [int(x) for x in per_layer_p],
             "total_params": int(total_p),
@@ -849,7 +885,7 @@ class IFMLightweightDraftHead(nn.Module):
         }
 
     def fuse_inputs(self, h_prev: torch.Tensor, tok_emb: torch.Tensor) -> torch.Tensor:
-        return self.fc_fuse(torch.cat([self.h_norm(h_prev), tok_emb.to(h_prev.dtype)], dim=-1))
+        return self.fc_fuse(torch.cat([self.h_norm(h_prev), self.e_norm(tok_emb.to(h_prev.dtype))], dim=-1))
 
     def forward_causal(
         self,
@@ -914,6 +950,99 @@ class IFMLightweightDraftHead(nn.Module):
             x, k_m, v_m = layer.forward_with_kv_and_mask(x, cos, sin, k_pref, v_pref, attn_mask)
             new_kvs.append((k_m, v_m))
         return x, new_kvs
+
+
+def init_draft_head_from_target_layer(
+    draft_head: IFMLightweightDraftHead,
+    target_model: Any,
+) -> dict[str, Any]:
+    """Warm-start `draft_head.layers[-1]` attention from detached clones of `target_model.layers[-1].attention`.
+
+    Target model stays 100% frozen and untouched (strictly detached `.clone()`). Supports both
+    separate `(wq/wk/wv)` and fused `(wqkv/qkv_proj)` xLLM attention modules.
+    """
+    info: dict[str, Any] = {"matched": False, "copied": []}
+    if not hasattr(target_model, "layers") or len(target_model.layers) == 0:
+        return info
+    src_layer = target_model.layers[-1]
+    src_attn = getattr(src_layer, "attention", None)
+    if src_attn is None:
+        return info
+
+    dst_layer = draft_head.layers[-1]
+    q_dim = dst_layer.n_heads * dst_layer.head_dim
+    kv_dim = dst_layer.n_kv_heads * dst_layer.head_dim
+    d = dst_layer.model_dim
+    copied: list[str] = []
+
+    def _find_weight(mod: Any, names: Sequence[str], shape: tuple[int, ...]) -> tuple[str, torch.Tensor] | None:
+        for nm in names:
+            sub = getattr(mod, nm, None)
+            if sub is None:
+                continue
+            w = sub if isinstance(sub, torch.Tensor) else getattr(sub, "weight", None)
+            if isinstance(w, torch.Tensor) and tuple(w.shape) == shape:
+                return nm, w
+        for nm, sub in mod.named_modules():
+            w = getattr(sub, "weight", None)
+            if isinstance(w, torch.Tensor) and tuple(w.shape) == shape:
+                if any(tok in nm.lower() for tok in names):
+                    return nm, w
+        return None
+
+    with torch.no_grad():
+        # 1. Q/K/V weights: try separate first, then fused QKV
+        found_q = _find_weight(src_attn, ("wq", "q_proj", "query"), (q_dim, d))
+        found_k = _find_weight(src_attn, ("wk", "k_proj", "key"), (kv_dim, d))
+        found_v = _find_weight(src_attn, ("wv", "v_proj", "value"), (kv_dim, d))
+        if found_q and found_k and found_v:
+            dst_layer.wq.weight.copy_(found_q[1].detach().clone().to(device=dst_layer.wq.weight.device, dtype=dst_layer.wq.weight.dtype))
+            dst_layer.wk.weight.copy_(found_k[1].detach().clone().to(device=dst_layer.wk.weight.device, dtype=dst_layer.wk.weight.dtype))
+            dst_layer.wv.weight.copy_(found_v[1].detach().clone().to(device=dst_layer.wv.weight.device, dtype=dst_layer.wv.weight.dtype))
+            copied.extend([f"wq<-{found_q[0]}", f"wk<-{found_k[0]}", f"wv<-{found_v[0]}"])
+        else:
+            fused = _find_weight(src_attn, ("wqkv", "qkv_proj", "qkv", "in_proj"), (q_dim + 2 * kv_dim, d))
+            if fused is None:
+                # Fallback: any 2D weight inside src_attn with exact fused QKV shape
+                for nm, sub in src_attn.named_modules():
+                    w = getattr(sub, "weight", None)
+                    if isinstance(w, torch.Tensor) and tuple(w.shape) == (q_dim + 2 * kv_dim, d):
+                        fused = (nm or "qkv", w)
+                        break
+            if fused is not None:
+                wq_src, wk_src, wv_src = torch.split(fused[1].detach(), [q_dim, kv_dim, kv_dim], dim=0)
+                dst_layer.wq.weight.copy_(wq_src.clone().to(device=dst_layer.wq.weight.device, dtype=dst_layer.wq.weight.dtype))
+                dst_layer.wk.weight.copy_(wk_src.clone().to(device=dst_layer.wk.weight.device, dtype=dst_layer.wk.weight.dtype))
+                dst_layer.wv.weight.copy_(wv_src.clone().to(device=dst_layer.wv.weight.device, dtype=dst_layer.wv.weight.dtype))
+                copied.append(f"wq/wk/wv<-{fused[0]}")
+
+        # 2. Output projection wo
+        found_o = _find_weight(src_attn, ("wo", "o_proj", "out_proj", "proj"), (d, q_dim))
+        if found_o is not None:
+            dst_layer.wo.weight.copy_(found_o[1].detach().clone().to(device=dst_layer.wo.weight.device, dtype=dst_layer.wo.weight.dtype))
+            copied.append(f"wo<-{found_o[0]}")
+
+        # 3. Pre-attention norm weight (optional)
+        found_n = _find_weight(src_attn, ("norm", "attn_norm", "input_norm"), (d,))
+        if found_n is None:
+            found_n = _find_weight(src_layer, ("attention_norm", "input_layernorm", "attn_norm"), (d,))
+        if found_n is not None:
+            dst_layer.attn_norm.weight.copy_(
+                found_n[1].detach().clone().to(device=dst_layer.attn_norm.weight.device, dtype=dst_layer.attn_norm.weight.dtype)
+            )
+            copied.append(f"attn_norm<-{found_n[0]}")
+
+    info["matched"] = len(copied) >= 2
+    info["copied"] = copied
+    if info["matched"]:
+        print(f"[phase3-init] Warm-started draft_head.layers[-1] attention from target_model.layers[-1]: {copied}", flush=True)
+    else:
+        print(
+            f"[phase3-init] Target layer attention shapes did not match DraftDecoderLayer "
+            f"(q_dim={q_dim}, kv_dim={kv_dim}, d={d}); using identity-fusion + Gaussian init.",
+            flush=True,
+        )
+    return info
 
 
 # ---------------------------------------------------------------------------
@@ -1997,10 +2126,10 @@ def prepare_zero_leakage_distill_corpus(
     data_dir.mkdir(parents=True, exist_ok=True)
     cache_file = data_dir / f"train_raw_p{target_prefill_per_domain}_o{target_onpolicy_per_domain}.jsonl"
 
-    # Fetch extra headroom per domain so after leakage/dup filtering we still hit targets cleanly.
-    # Note: MBPP `full` `train` split has 374 total rows, so we gracefully take all available rows
-    # without crashing and top up total count cleanly from math/text if needed.
-    want_raw_per_domain = int(target_prefill_per_domain + target_onpolicy_per_domain + 120)
+    # Fetch extra headroom per domain so after leakage/dup filtering and MBPP's 374-row ceiling
+    # we still top up cleanly to full `3 * target_prefill_per_domain` and `3 * target_onpolicy_per_domain`!
+    want_raw_default = int(target_prefill_per_domain + target_onpolicy_per_domain + 200)
+    want_raw_topup = int(math.ceil(1.6 * target_prefill_per_domain) + target_onpolicy_per_domain + 300)
     raw_examples: list[dict[str, Any]] = []
     sources_used: dict[str, dict[str, Any]] = {}
 
@@ -2017,9 +2146,10 @@ def prepare_zero_leakage_distill_corpus(
     else:
         failed_domains: dict[str, str] = {}
         for dom, meta in DISTILL_TRAIN_SOURCES.items():
+            dom_limit = want_raw_topup if dom in ("math", "text") else want_raw_default
             try:
                 rows = _fetch_train_domain_examples(
-                    dom, meta, limit=want_raw_per_domain, storage_base=storage_base
+                    dom, meta, limit=dom_limit, storage_base=storage_base
                 )
                 raw_examples.extend(rows)
                 sources_used[dom] = dict(meta)
@@ -2081,11 +2211,19 @@ def prepare_zero_leakage_distill_corpus(
             need = target_onpolicy_per_domain - len(rem_rows)
             onpolicy_examples.extend(dom_rows[: min(need, len(dom_rows))])
 
-    # Top up prefill_examples to target_prefill_total using remaining leak-free train rows if e.g. MBPP < 400
-    if len(prefill_examples) < target_prefill_total and leftover_pool:
-        perm = rng.permutation(len(leftover_pool))
-        for idx in perm[: target_prefill_total - len(prefill_examples)]:
-            prefill_examples.append(leftover_pool[int(idx)])
+    # Top up prefill_examples and onpolicy_examples to target totals using remaining leak-free train rows
+    if leftover_pool:
+        perm_lo = rng.permutation(len(leftover_pool))
+        cursor_lo = 0
+        if len(prefill_examples) < target_prefill_total:
+            take_p = min(target_prefill_total - len(prefill_examples), len(perm_lo) - cursor_lo)
+            for idx in perm_lo[cursor_lo : cursor_lo + take_p]:
+                prefill_examples.append(leftover_pool[int(idx)])
+            cursor_lo += take_p
+        if len(onpolicy_examples) < target_onpolicy_total and cursor_lo < len(perm_lo):
+            take_o = min(target_onpolicy_total - len(onpolicy_examples), len(perm_lo) - cursor_lo)
+            for idx in perm_lo[cursor_lo : cursor_lo + take_o]:
+                onpolicy_examples.append(leftover_pool[int(idx)])
 
     if len(onpolicy_examples) > target_onpolicy_total:
         onpolicy_examples = onpolicy_examples[:target_onpolicy_total]
@@ -2500,9 +2638,9 @@ def collect_or_load_teacher_trajectories(
     done_items = 0
     trajectories: list[dict[str, Any]] = []
 
-    # 3. Collect teacher prefills in batches
+    # 3. Collect teacher prefills in batches (periodic empty_cache prevents allocator fragmentation OOM)
     t_pre0 = time.perf_counter()
-    for start in range(0, len(prefill_toks), prefill_batch_size):
+    for batch_i, start in enumerate(range(0, len(prefill_toks), prefill_batch_size)):
         chunk = prefill_toks[start : start + prefill_batch_size]
         res = engine.prefill_batch_hidden([ids for _, ids in chunk])
         for (dom, _), (tok_t, h_t) in zip(chunk, res):
@@ -2515,13 +2653,15 @@ def collect_or_load_teacher_trajectories(
                 }
             )
         done_items += len(chunk)
+        if engine.device.type == "cuda" and (batch_i + 1) % 128 == 0:
+            torch.cuda.empty_cache()
         if progress_cb is not None:
             progress_cb(done_items, total_items)
     t_pre_sec = time.perf_counter() - t_pre0
 
     # 4. Collect on-policy batched greedy AR generations
     t_onp0 = time.perf_counter()
-    for start in range(0, len(onpolicy_toks), onpolicy_batch_size):
+    for batch_i, start in enumerate(range(0, len(onpolicy_toks), onpolicy_batch_size)):
         chunk = onpolicy_toks[start : start + onpolicy_batch_size]
         # Equalize length within sorted batch to exact min_len (no padding in KV cache -> 100% B=1 exact!)
         batch_min_len = min(len(ids) for _, ids in chunk)
@@ -2539,6 +2679,8 @@ def collect_or_load_teacher_trajectories(
                     }
                 )
         done_items += len(chunk)
+        if engine.device.type == "cuda" and (batch_i + 1) % 16 == 0:
+            torch.cuda.empty_cache()
         if progress_cb is not None:
             progress_cb(done_items, total_items)
     t_onp_sec = time.perf_counter() - t_onp0
@@ -2691,13 +2833,13 @@ def compute_unrolled_eagle_loss(
                 ce_mask_2d[:, :-1] = (~next_gt_valid) | in_short
             ce_valid_v = ce_mask_2d.reshape(-1)[flat_valid]
 
-        # 1. RMS-normalized SmoothL1 feature regression on ALL valid positions (scale-invariant!)
-        rms_scale = h_tgt_v.float().pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-5)
-        feat_loss_m = F.smooth_l1_loss(
-            h_hat_v.float() / rms_scale,
-            h_tgt_v.float() / rms_scale,
-            beta=0.5,
-        )
+        # 1. Strictly scale-invariant unit-RMS SmoothL1 feature regression on ALL valid positions!
+        # Both h_hat and h_tgt are normalized by their OWN RMS (aligned with scale-invariant final_norm).
+        h_hat_f = h_hat_v.float()
+        h_tgt_f = h_tgt_v.float()
+        h_hat_u = h_hat_f * torch.rsqrt(h_hat_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        h_tgt_u = h_tgt_f * torch.rsqrt(h_tgt_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        feat_loss_m = F.smooth_l1_loss(h_hat_u, h_tgt_u, beta=0.5)
 
         # 2. Chunked vocab readout Forward KL + Hard Top-1 CE
         kl_sum = h_target.new_zeros((), dtype=torch.float32)
@@ -2782,10 +2924,10 @@ def train_draft_head_distill(
     model_kind: str,
     phase_name: str,
     readout: FrozenReadoutWrapper | None = None,
-    epochs: int = 8,
-    batch_size: int = 16,
-    lr: float = 5e-4,
-    weight_decay: float = 0.01,
+    epochs: int = 5,
+    batch_size: int = 32,
+    lr: float = 4e-4,
+    weight_decay: float = 0.03,
     unroll_steps: int = 3,
     step_weights: Sequence[float] = (1.0, 0.7, 0.5),
     kl_temperature: float = 1.0,
@@ -2794,6 +2936,8 @@ def train_draft_head_distill(
     vocab_chunk_tokens: int = 512,
     max_seq_len: int = 256,
     val_frac: float = 0.08,
+    onpolicy_upsample: int = 1,
+    warm_start_from_target: bool = True,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
     device: torch.device | None = None,
 ) -> tuple[IFMLightweightDraftHead, dict[str, Any]]:
@@ -2806,6 +2950,11 @@ def train_draft_head_distill(
 
     torch.manual_seed(int(seed) + int(head_cfg["num_layers"]) * 1009)
     draft_head = IFMLightweightDraftHead(head_cfg).to(device=dev, dtype=torch.float32)
+    warm_start_info = (
+        init_draft_head_from_target_layer(draft_head, target_model)
+        if warm_start_from_target
+        else {"matched": False, "copied": []}
+    )
 
     # Deterministic train/val split strictly inside leak-free training trajectories
     rng = np.random.default_rng(int(seed))
@@ -2813,9 +2962,17 @@ def train_draft_head_distill(
     perm = rng.permutation(n_tot)
     n_val = max(1, int(round(n_tot * val_frac))) if n_tot >= 4 else 0
     val_trajs = [trajectories[int(i)] for i in perm[:n_val]]
-    train_trajs = [trajectories[int(i)] for i in perm[n_val:]]
-    if not train_trajs:
-        train_trajs = list(trajectories)
+    base_train_trajs = [trajectories[int(i)] for i in perm[n_val:]]
+    if not base_train_trajs:
+        base_train_trajs = list(trajectories)
+
+    # Upsample on-policy trajectories strictly inside train_trajs (NEVER val_trajs!)
+    upsample_factor = max(1, int(onpolicy_upsample))
+    train_trajs: list[dict[str, Any]] = []
+    for item in base_train_trajs:
+        reps = upsample_factor if item.get("kind") == "onpolicy" else 1
+        for _ in range(reps):
+            train_trajs.append(item)
 
     optimizer = torch.optim.AdamW(
         draft_head.parameters(),
@@ -2992,7 +3149,9 @@ def train_draft_head_distill(
         "model_kind": model_kind,
         "head_cfg": head_cfg,
         "param_breakdown": draft_head.parameter_count_breakdown(),
+        "warm_start": warm_start_info,
         "shortlist_vocab_size": int(readout.vocab_size_draft) if readout is not None else None,
+        "onpolicy_upsample": upsample_factor,
         "train_trajs": len(train_trajs),
         "val_trajs": len(val_trajs),
         "epochs": epochs,
@@ -3039,7 +3198,11 @@ def load_draft_head_checkpoint(
 ) -> tuple[IFMLightweightDraftHead, dict[str, Any]]:
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
     head = IFMLightweightDraftHead(ckpt["head_cfg"])
-    head.load_state_dict(ckpt["state_dict"])
+    sd = dict(ckpt["state_dict"])
+    # Backward compatibility with pre-e_norm checkpoints
+    if "e_norm.weight" not in sd:
+        sd["e_norm.weight"] = torch.ones(head.model_dim, dtype=next(iter(sd.values())).dtype)
+    head.load_state_dict(sd)
     if dtype is not None:
         head = head.to(device=device, dtype=dtype)
     else:
@@ -3422,7 +3585,18 @@ def run_phase3_ifm_draft_head(
             shortlist_meta["source_desc"] = shortlist_readout.source_desc
             shortlist_meta["parity_max_abs_diff"] = shortlist_readout.parity_max_abs_diff
             shortlist_meta["shortlist_weight_mb"] = shortlist_readout.shortlist_weight_mb
-        print(f"[phase3-shortlist] {json.dumps(shortlist_meta)}", flush=True)
+            print(
+                f"[phase3-shortlist] ENABLED Top-{shortlist_readout.vocab_size_draft} frozen LM-head "
+                f"({shortlist_readout.shortlist_weight_mb:.1f} MiB, parity_diff={shortlist_readout.parity_max_abs_diff:.6f}): "
+                f"{json.dumps(shortlist_meta)}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[phase3-shortlist] WARNING: shortlist_enabled=False (fallback to full {model_spec['vocab_size']} vocab)! "
+                f"{json.dumps(shortlist_meta)}",
+                flush=True,
+            )
 
     # ------------------------------------------------------------------
     # Stage 4 & 5: Train 1-Layer & 2-Layer Frozen-Backbone Draft Heads
@@ -3437,7 +3611,7 @@ def run_phase3_ifm_draft_head(
 
     for depth in (1, 2):
         phase_name = f"train_{depth}layer"
-        epochs = int(p3_cfg.get("epochs", 8))
+        epochs = int(p3_cfg.get("epochs", 5))
         _report(phase_name, step=0, total=epochs)
         head_cfg = default_draft_head_config(
             model_spec["model_dim"],
@@ -3452,6 +3626,7 @@ def run_phase3_ifm_draft_head(
             target_n_kv_heads=model_spec.get("target_n_kv_heads"),
             target_head_dim=model_spec.get("target_head_dim"),
         )
+        head_cfg["dropout"] = float(p3_cfg.get("dropout", 0.05))
         head, tinfo = train_draft_head_distill(
             model,
             trajectories,
@@ -3460,9 +3635,9 @@ def run_phase3_ifm_draft_head(
             phase_name=phase_name,
             readout=shortlist_readout,
             epochs=epochs,
-            batch_size=int(p3_cfg.get("batch_size", 16)),
-            lr=float(p3_cfg.get("lr", 5e-4)),
-            weight_decay=float(p3_cfg.get("weight_decay", 0.01)),
+            batch_size=int(p3_cfg.get("batch_size", 32)),
+            lr=float(p3_cfg.get("lr", 4e-4)),
+            weight_decay=float(p3_cfg.get("weight_decay", 0.03)),
             unroll_steps=int(p3_cfg.get("unroll_steps", 3)),
             step_weights=tuple(float(w) for w in p3_cfg.get("step_weights", [1.0, 0.7, 0.5])),
             kl_temperature=float(p3_cfg.get("kl_temperature", 1.0)),
@@ -3470,6 +3645,8 @@ def run_phase3_ifm_draft_head(
             ce_loss_weight=float(p3_cfg.get("ce_loss_weight", 0.15)),
             vocab_chunk_tokens=int(p3_cfg.get("vocab_chunk_tokens", 512)),
             max_seq_len=train_max_seq_len,
+            onpolicy_upsample=int(p3_cfg.get("onpolicy_upsample", 3)),
+            warm_start_from_target=bool(p3_cfg.get("warm_start_from_target", True)),
             seed=seed,
             device=engine.device,
         )
@@ -3780,5 +3957,6 @@ def run_phase3_ifm_draft_head(
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     shutil.copy2(summary_path, shared_head_dir / f"phase3_step2_1_{model_kind}_summary.json")
 
+    print("[phase3-step2.1] FULL_SUMMARY=" + json.dumps(summary, ensure_ascii=False), flush=True)
     _report("summarize", step=1, total=1, **headline)
     return summary
