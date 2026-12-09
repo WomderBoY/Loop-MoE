@@ -61,6 +61,10 @@ from .ifm_draft_head import (
     inspect_ifm_model_spec,
     load_draft_head_checkpoint,
 )
+from .triton_static_kv_kernels import (
+    triton_static_kv_causal_gqa,
+    verify_triton_static_kv_gqa_parity,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -740,7 +744,7 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
         deterministic: bool = True,
         training: bool = False,
     ) -> torch.Tensor:
-        """Zero-sync in-place Static-KV SDPA replacement for `xllm.modules.causal_attention.flash_attention`."""
+        """Zero-sync in-place Static-KV Triton GQA replacement for `xllm.modules.causal_attention.flash_attention`."""
         v_idx = self._hook_visit_idx
         pos_ids = self._hook_pos_ids
         assert pos_ids is not None
@@ -749,20 +753,16 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
         self.k_cache[v_idx].index_copy_(2, pos_ids, kt)
         self.v_cache[v_idx].index_copy_(2, pos_ids, vt)
 
-        q_pos_col = pos_ids.view(1, 1, -1, 1)
-        attn_mask = self.k_arange <= q_pos_col  # [1, 1, q_len, max_len] bool
-        qt = q.transpose(1, 2)  # [1, n_heads, q_len, d]
-        out = F.scaled_dot_product_attention(
-            qt,
+        out_bqh = torch.empty(q.shape, dtype=q.dtype, device=q.device)
+        triton_static_kv_causal_gqa(
+            q.transpose(1, 2),
             self.k_cache[v_idx],
             self.v_cache[v_idx],
-            attn_mask=attn_mask,
-            dropout_p=0.0,
-            is_causal=False,
+            pos_ids,
             scale=scale,
-            enable_gqa=(qt.shape[1] != kt.shape[1]),
+            out=out_bqh.transpose(1, 2),
         )
-        return out.transpose(1, 2).contiguous()
+        return out_bqh
 
     @contextlib.contextmanager
     def _install_static_kv_hook(self) -> Iterator[None]:
@@ -1098,8 +1098,23 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
             )
 
         self.reset_static_kv(clear_buffers=True)
+        # 4. Multi-tile (> 2*BLOCK_N) Triton Static-KV GQA + RMSNorm numerical parity check
+        triton_gqa_parity = verify_triton_static_kv_gqa_parity(
+            self.device,
+            self.dtype,
+            n_heads=max(4, self.n_kv_heads * 4),
+            n_kv_heads=max(1, self.n_kv_heads),
+            head_dim=min(self.head_dim, 256) if self.head_dim > 0 else 64,
+        )
         tol = 2e-2 if self.dtype in (torch.bfloat16, torch.float16) else 1e-4
-        ok = (pre_diff < tol) and (q1_diff < tol) and (q8_diff < tol) and q1_top1_eq and q8_top1_eq
+        ok = (
+            (pre_diff < tol)
+            and (q1_diff < tol)
+            and (q8_diff < tol)
+            and q1_top1_eq
+            and q8_top1_eq
+            and bool(triton_gqa_parity["passed"])
+        )
         res = {
             "passed": bool(ok),
             "tol": tol,
@@ -1109,6 +1124,7 @@ class StaticKVIFMEngine(FastIFMPhase2Engine):
             "q8_max_abs_diff": q8_diff,
             "q8_top1_eq": bool(q8_top1_eq),
             "huginn_recurrent_init_check": huginn_check,
+            "triton_gqa_parity": triton_gqa_parity,
         }
         if not ok:
             raise RuntimeError(f"StaticKVIFMEngine startup parity check FAILED: {res}")
@@ -2347,6 +2363,7 @@ def run_phase3_ifm_cudagraph(
     two_stage_parities: dict[str, Any] = {}
     cold_l2_costs: dict[str, Any] = {}
     cost_scale_sweeps: dict[str, Any] = {}
+    draft_head_cg_bench: dict[str, Any] = {}
 
     for k_val in eval_k_list:
         q_a = k_val + 1
@@ -2361,7 +2378,21 @@ def run_phase3_ifm_cudagraph(
             flush_mib=256,
             seed=seed,
         )
+        draft_head_cg_bench[f"k{k_val}"] = draft_lat
+        draft_warm_ms = float(draft_lat["warm"]["total_draft_ms"])
         draft_cold_ms = float(draft_lat["cold_l2"]["total_draft_ms"])
+        print(
+            f"[phase3-cg] Fused Draft-k (k={k_val}, layers={draft_head.num_layers}, "
+            f"fast_inf={draft_head.is_fast_inference_enabled}, "
+            f"shortlist={readout.vocab_size_draft if readout is not None else 'full'}) "
+            f"draft_head_cg_warm_ms={draft_warm_ms:.3f}ms "
+            f"(layers={float(draft_lat['warm']['draft_layers_ms']):.3f}ms, "
+            f"lm_head={float(draft_lat['warm']['frozen_lm_head_ms']):.3f}ms) | "
+            f"draft_head_cg_cold_ms={draft_cold_ms:.3f}ms "
+            f"(layers={float(draft_lat['cold_l2']['draft_layers_ms']):.3f}ms, "
+            f"lm_head={float(draft_lat['cold_l2']['frozen_lm_head_ms']):.3f}ms)",
+            flush=True,
+        )
 
         for clp in cut_loops:
             pr = draft_probes[(k_val, clp)]
@@ -2396,6 +2427,7 @@ def run_phase3_ifm_cudagraph(
 
     # Inject calibrated Cold-L2 costs into N-gram probe (draft_cost ~ 0.05 ms!)
     c_primary = cold_l2_costs[f"k{primary_k}_loop{primary_cut_loop}"]
+    d_primary = draft_head_cg_bench[f"k{primary_k}"]
     ngram_probe.set_bucket_costs(
         draft_cost_ms=0.05,
         stage_a_cost_ms=float(c_primary["stage_a_ms"]),
@@ -2408,6 +2440,8 @@ def run_phase3_ifm_cudagraph(
         total=1,
         two_stage_parity_ok=1.0,
         cold_l2_ar_ms=float(c_primary["ar_q1_ms"]) if c_primary.get("ar_q1_ms") is not None else 0.0,
+        draft_head_cg_warm_ms=float(d_primary["warm"]["total_draft_ms"]),
+        draft_head_cg_cold_ms=float(d_primary["cold_l2"]["total_draft_ms"]),
     )
 
     # ------------------------------------------------------------------
@@ -2704,6 +2738,10 @@ def run_phase3_ifm_cudagraph(
         "gumbel_shed_ms_per_tok": float(sh_gum["total_decode_ms_per_tok"]),
         "gumbel_shed_gain_vs_lockstep_pct": float(sh_gum["gain_vs_lockstep_pct"]),
         "gumbel_shed_vs_lockstep_exact": float(sh_gum["parity_vs_lockstep"]["exact_request_rate"]),
+        "draft_head_cg_warm_ms": float(d_primary["warm"]["total_draft_ms"]),
+        "draft_head_cg_cold_ms": float(d_primary["cold_l2"]["total_draft_ms"]),
+        "draft_head_layers_cold_ms": float(d_primary["cold_l2"]["draft_layers_ms"]),
+        "draft_head_lm_head_cold_ms": float(d_primary["cold_l2"]["frozen_lm_head_ms"]),
         "two_stage_parity_ok": 1.0,
     }
 
@@ -2713,12 +2751,14 @@ def run_phase3_ifm_cudagraph(
         "model_kind": model_kind,
         "model_spec": model_spec,
         "draft_head_checkpoint": str(ckpt_path),
+        "draft_head_fast_inference": bool(draft_head.is_fast_inference_enabled),
         "shortlist_enabled": readout is not None,
         "shortlist_vocab_size": int(readout.vocab_size_draft) if readout is not None else None,
         "startup_checks": {
             "static_kv_parity": static_parity,
             "two_stage_parity": two_stage_parities,
         },
+        "draft_head_cg_bench": draft_head_cg_bench,
         "cold_l2_bucket_calibration": cold_l2_costs,
         "probe_training_calib": probe_train_reports,
         "cost_scale_selection_calib": cost_scale_sweeps,

@@ -51,6 +51,12 @@ from loop_spec.phase3.ifm_draft_head import (
     freeze_target_model,
     inspect_ifm_model_spec,
 )
+from loop_spec.phase3.triton_static_kv_kernels import (
+    pytorch_rms_norm_lastdim,
+    triton_rms_norm_lastdim,
+    triton_static_kv_causal_gqa,
+    verify_triton_static_kv_gqa_parity,
+)
 from tests.test_phase2_ifm import _FakeIFMModel
 
 
@@ -95,6 +101,7 @@ class Phase3IFMCudaGraphTests(unittest.TestCase):
         ET.fromstring(f"<root>{view_xml}</root>")
 
         for py_file in (
+            "loop_spec/phase3/triton_static_kv_kernels.py",
             "loop_spec/phase3/ifm_cuda_graph_engine.py",
             "loop_spec/phase3/ifm_draft_head.py",
             "loop_spec/cli.py",
@@ -382,6 +389,104 @@ class Phase3IFMCudaGraphTests(unittest.TestCase):
                 compute_token_parity_ledger(ng_sh["tokens_by_request"], ng_ls["tokens_by_request"])["exact_request_rate"],
                 1.0,
             )
+
+    def test_fused_prepare_fast_inference_parity_and_checkpoint_compat(self):
+        """Verify zero-retraining `prepare_fast_inference()` matches unfused DraftDecoderLayer to <1e-3 (BF16) / <1e-5 (FP32)."""
+        torch.manual_seed(31)
+
+        for num_layers in (1, 2):
+            cfg = default_draft_head_config(
+                32, num_layers=num_layers, n_heads=8, n_kv_heads=2, head_dim=4, mlp_dim=64, max_seq_len=64
+            )
+            for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+                model_d = _FakeIFMModel("ifm_ouro", dim=32, inter_dim=48, vocab_size=64, num_experts=25, seed=31).to(
+                    dtype=dtype
+                )
+                freeze_target_model(model_d)
+                head_ref = IFMLightweightDraftHead(cfg).to(dtype=dtype).eval()
+                orig_keys = set(head_ref.state_dict().keys())
+                orig_params = head_ref.parameter_count_breakdown()["total_params"]
+
+                head_fused = IFMLightweightDraftHead(cfg).to(dtype=dtype)
+                head_fused.load_state_dict(head_ref.state_dict())
+                head_fused.prepare_fast_inference()
+                self.assertTrue(head_fused.is_fast_inference_enabled)
+                # Non-persistent buffers must NOT pollute state_dict or parameter counts!
+                self.assertEqual(set(head_fused.state_dict().keys()), orig_keys)
+                self.assertEqual(head_fused.parameter_count_breakdown()["total_params"], orig_params)
+
+                h_pref = torch.randn((1, 6, 32), dtype=dtype)
+                tok_pref = torch.randint(0, 64, (1, 6), dtype=torch.long)
+                h_cur = torch.randn((1, 1, 32), dtype=dtype)
+
+                with torch.inference_mode():
+                    y_ref = head_ref.forward_causal(h_pref, model_d.embed(tok_pref).to(dtype))
+                    y_fused = head_fused.forward_causal(h_pref, model_d.embed(tok_pref).to(dtype))
+                diff_causal = float((y_ref.float() - y_fused.float()).abs().max().item())
+                self.assertLess(diff_causal, 1e-3 if dtype == torch.bfloat16 else tol, f"Causal fused mismatch (L={num_layers}, {dtype}): {diff_causal}")
+
+                r_ref = StaticKVDraftRunner(
+                    head_ref, model_d, max_seq_len=64, dtype=dtype, device=torch.device("cpu"), enable_fast_inference=False
+                )
+                r_fused = StaticKVDraftRunner(
+                    head_fused, model_d, max_seq_len=64, dtype=dtype, device=torch.device("cpu"), enable_fast_inference=True
+                )
+                r_ref.sync_target_prefix(h_pref, tok_pref, start_pos=0)
+                r_fused.sync_target_prefix(h_pref, tok_pref, start_pos=0)
+                ids_ref, probs_ref, hs_ref = r_ref.draft_k_eager(h_cur, 7, k=5, return_hiddens=True)
+                ids_fused, probs_fused, hs_fused = r_fused.draft_k_eager(h_cur, 7, k=5, return_hiddens=True)
+                h_max_diff = max(
+                    float((a.float() - b.float()).abs().max().item()) for a, b in zip(hs_ref, hs_fused)
+                )
+                self.assertLess(h_max_diff, tol, f"Static-KV fused rollout mismatch (L={num_layers}, {dtype}): {h_max_diff}")
+                if dtype == torch.float32:
+                    self.assertEqual(ids_ref, ids_fused)
+                    for pa, pb in zip(probs_ref, probs_fused):
+                        self.assertAlmostEqual(pa, pb, places=4)
+
+    def test_static_kv_causal_gqa_and_rms_norm_cpu_fallback_parity(self):
+        """Verify CPU fallback parity of `triton_static_kv_causal_gqa` (standard & strided BQH) and `triton_rms_norm_lastdim`."""
+        res_fp32 = verify_triton_static_kv_gqa_parity("cpu", torch.float32)
+        self.assertTrue(res_fp32["passed"])
+        self.assertLess(res_fp32["max_abs_diff"], 1e-5)
+
+        res_bf16 = verify_triton_static_kv_gqa_parity("cpu", torch.bfloat16)
+        self.assertTrue(res_bf16["passed"])
+        self.assertLess(res_bf16["max_abs_diff"], 2e-2)
+
+        # Direct manual matmul causal GQA check (n_heads=24, n_kv_heads=6, head_dim=64, seq_len=137)
+        torch.manual_seed(77)
+        n_heads, n_kv, max_s, d = 24, 6, 256, 64
+        q_bqh = torch.randn((1, 8, n_heads, d), dtype=torch.float32)
+        k_cache = torch.randn((1, n_kv, max_s, d), dtype=torch.float32)
+        v_cache = torch.randn((1, n_kv, max_s, d), dtype=torch.float32)
+        pos_ids = torch.arange(130, 138, dtype=torch.long)
+
+        # Independent manual reference with explicit GQA repeat_interleave & causal mask
+        gqa = n_heads // n_kv
+        k_rep = k_cache.repeat_interleave(gqa, dim=1)  # [1, 24, 256, 64]
+        v_rep = v_cache.repeat_interleave(gqa, dim=1)
+        qt = q_bqh.transpose(1, 2)
+        scores = torch.matmul(qt, k_rep.transpose(-2, -1)) / (d ** 0.5)
+        k_idx = torch.arange(max_s, dtype=torch.long).view(1, 1, 1, max_s)
+        mask = k_idx <= pos_ids.view(1, 1, 8, 1)
+        scores = scores.masked_fill(~mask, float("-inf"))
+        manual_ref = torch.matmul(torch.softmax(scores, dim=-1), v_rep)
+
+        out_std = triton_static_kv_causal_gqa(qt, k_cache, v_cache, pos_ids)
+        self.assertLess(float((out_std - manual_ref).abs().max().item()), 1e-5)
+
+        out_bqh = torch.empty((1, 8, n_heads, d), dtype=torch.float32)
+        triton_static_kv_causal_gqa(qt, k_cache, v_cache, pos_ids, out=out_bqh.transpose(1, 2))
+        self.assertTrue(out_bqh.is_contiguous())
+        self.assertLess(float((out_bqh.transpose(1, 2) - manual_ref).abs().max().item()), 1e-5)
+
+        # Direct RMSNorm parity check
+        x = torch.randn((3, 1536), dtype=torch.float32)
+        w = torch.randn((1536,), dtype=torch.float32)
+        rn = triton_rms_norm_lastdim(x, w, eps=1e-6)
+        rn_ref = pytorch_rms_norm_lastdim(x, w, eps=1e-6)
+        self.assertLess(float((rn - rn_ref).abs().max().item()), 1e-6)
 
 
 if __name__ == "__main__":
