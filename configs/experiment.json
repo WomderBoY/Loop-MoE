@@ -4,7 +4,7 @@
   "seed": 20261210,
   "min_vram_mib": 70000,
   "gpu_index": null,
-  "gpu_wait_for_sibling_sec": 0,
+  "gpu_wait_for_sibling_sec": 1800,
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "comparison_module": "loop_spec.comparison.workloads",
   "comparison": {
