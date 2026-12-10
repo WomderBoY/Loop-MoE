@@ -4,6 +4,11 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# A800 comparisons reuse the verified migrated environments and assets.
+if python3 -c 'import json,sys; sys.exit(json.load(open("configs/experiment.json")).get("idea") != "a800_comparison")'; then
+  exec bash scripts/run_a800_comparison.sh
+fi
+
 if [[ -d /data1/shared && -w /data1/shared ]]; then
   STORAGE_BASE="/data1/shared/${USER}"
 else
