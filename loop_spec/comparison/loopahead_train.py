@@ -77,6 +77,7 @@ def train(root, output, cfg):
     opt = torch.optim.AdamW(model.parameters(),lr=cfg['learning_rate'],betas=tuple(cfg['betas']),weight_decay=cfg['weight_decay'])
     effective = cfg['microbatch']*cfg['gradient_accumulation']
     total = cfg['epochs']*math.ceil(len(sets['train'])*cfg['anchors_per_question']/effective)
+    print('::orx:: '+json.dumps(dict(phase='train',step=0,of=total,unit='updates')),flush=True)
     warmup=max(1,int(total*cfg['warmup_fraction']))
     best=(-math.inf,-math.inf)
     step=0
@@ -109,7 +110,9 @@ def train(root, output, cfg):
                         best=score
                         torch.save(dict(model=model.state_dict(),config=cfg,variant='r1',step=step,dev=metrics,target=manifest['target'],upstream=manifest['upstream'],audit=manifest['audit']),output/'best.pt')
                 log.write(json.dumps(row)+'\n')
-                if step%10==0 or step==total: print(json.dumps(row),flush=True)
+                if step%10==0 or step==total:
+                    print(json.dumps(row),flush=True)
+                    print('::orx:: '+json.dumps(dict(phase='train',step=step,of=total,unit='updates',m={'lad_train_loss':loss_value})),flush=True)
     saved=torch.load(output/'best.pt',weights_only=True)
     model.load_state_dict(saved['model'])
     confirmation=evaluate(model,sets['confirmation'],cfg)

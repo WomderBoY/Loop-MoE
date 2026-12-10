@@ -86,6 +86,7 @@ def _collect_locked(prepared, output, model_path, model_kind, xllm, max_new, max
         if manifest['audit']!=audit:raise ValueError('Resume audit mismatch')
         completed=validate_tensors(output,manifest,prompts)
         print(json.dumps(dict(phase='loopahead_resume_verified',completed=len(completed),usable=len(manifest['records']),remaining=len(prompts)-len(completed))),flush=True)
+        print('::orx:: '+json.dumps(dict(phase='collect',step=len(completed),of=len(prompts),unit='prompts')),flush=True)
         if manifest['state']=='complete':
             if completed!=set(range(len(prompts))):raise ValueError('Complete manifest omits source prompts')
             return manifest
@@ -177,6 +178,7 @@ def _collect_locked(prepared, output, model_path, model_kind, xllm, max_new, max
                 manifest['records'].sort(key=lambda r:r['index'])
             completed.add(index);save()
             print(json.dumps(dict(phase='loopahead_collect',original_index=index,processed=len(completed),records=len(manifest['records']),skipped=len(manifest['skipped']),record_seconds=time.monotonic()-started)),flush=True)
+            print('::orx:: '+json.dumps(dict(phase='collect',step=len(completed),of=len(prompts),unit='prompts')),flush=True)
     assert completed==set(range(len(prompts)))
     manifest.update(state='complete',max_new_tokens=max_new,max_prompt_tokens=max_prompt)
     save();return manifest
