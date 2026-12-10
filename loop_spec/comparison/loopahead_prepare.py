@@ -15,7 +15,11 @@ def rows(path):
     if path.suffix=='.parquet':
         import pyarrow.parquet as pq
         return pq.read_table(path).to_pylist()
-    if path.suffix=='.jsonl': return [json.loads(x) for x in path.read_text().splitlines() if x.strip()]
+    if path.suffix=='.jsonl':
+        # JSON permits Unicode line separators inside strings. splitlines()
+        # also splits those characters and corrupts otherwise valid records.
+        with path.open(encoding='utf-8') as source:
+            return [json.loads(line) for line in source if line.strip()]
     value=json.loads(path.read_text())
     return value if isinstance(value,list) else [value]
 
