@@ -13,11 +13,24 @@ def report(phase, step, total, **m):
 
 
 def call(module, *args):
-    subprocess.run([sys.executable,'-m',module,*map(str,args)],check=True)
+    expected=os.environ['LOOP_RESERVED_GPU_UUID']
+    verify=not (module.endswith('loopahead_prepare') and args and args[0]=='prepare')
+    command=[sys.executable,'-m','loop_spec.comparison.bound_worker',
+             '--expected-gpu-uuid',expected,'--module',module]
+    if verify:command.append('--verify-cuda')
+    subprocess.run([*command,'--',*map(str,args)],check=True)
 
 
 def ifm_gate(cfg,root,out):
     job=cfg['comparison']; kind=cfg['model']
+    if job.get('localize_first'):
+        report('localize',0,1)
+        call('loop_spec.comparison.ifm_baselines','--task','localize','--model',kind,
+             '--model-path',root/'models'/cfg['local_dir'],
+             '--xllm-loop-dir',root/'xllm-loop','--out-dir',out/'localization',
+             '--backend','eager','--requests',job['requests'],'--q-values',*job['q_values'],
+             '--cut-loops',*job['cut_loops'],'--native-reference')
+        report('localize',1,1)
     report('diagnose',0,1)
     call('loop_spec.comparison.ifm_baselines','--model',kind,
          '--model-path',root/'models'/cfg['local_dir'],
@@ -37,7 +50,41 @@ def ifm_gate(cfg,root,out):
            divergent_comparisons=total-exact)
 
 
+def ifm_author(cfg,root,out):
+    report('author_pilot',0,1)
+    kind=cfg['model']
+    effective=json.loads(Path('configs/comparison/ifm_ouro_author_pilot.json').read_text())
+    effective.update(model=kind,model_path=str(root/'models'/cfg['local_dir']),
+                     xllm_loop_dir=str(root/'xllm-loop'),
+                     draft_head=str(root/'artifacts/phase3_draft_heads'/kind/'best_draft_head.pt'),
+                     requests=cfg['comparison']['requests'],max_new_tokens=cfg['comparison']['max_new_tokens'])
+    path=out/'author_effective_config.json';path.write_text(json.dumps(effective,indent=2)+'\n')
+    call('loop_spec.comparison.ifm_baselines','--config',path,'--out-dir',out)
+    data=json.loads((out/'ifm_author_pilot.json').read_text())
+    outputs=[v for r in data['requests'] for k,v in r['outputs'].items() if k!='ar']
+    exact=sum(v['vs_ar']['exact'] for v in outputs)
+    fidelity=sum(r['outputs']['ar']['vs_static_q1_ar']['exact'] for r in data['requests'])/len(data['requests'])
+    report('author_pilot',1,1,min_exact_rate=exact/len(outputs),divergent_comparisons=len(outputs)-exact,
+           backend_ar_fidelity_rate=fidelity)
+
+
+def inkling_incremental(cfg,root,out):
+    report('incremental_pilot',0,1)
+    source=root/'runs'/cfg['comparison']['reference_run']/'inkling_author_smoke.json'
+    prompt=json.loads(source.read_text())['prompt_token_ids']
+    ids=out/'prompt_ids.json';ids.write_text(json.dumps(prompt)+'\n')
+    call('loop_spec.comparison.inkling_incremental','--model',root/'models'/cfg['local_dir'],
+         '--prompt-ids',ids,'--upstream-root',root/'upstream',
+         '--max-new-tokens',cfg['comparison']['max_new_tokens'],'--capacity',256,
+         '--output',out/'inkling_incremental_pilot.json')
+    result=json.loads((out/'inkling_incremental_pilot.json').read_text())
+    report('incremental_pilot',1,1,min_exact_rate=min(float(v['native_ar_parity']) for k,v in result.items() if k!='native_ar'),
+           divergent_comparisons=sum(not v['native_ar_parity'] for k,v in result.items() if k!='native_ar'))
+
+
 def inkling_authors(cfg,root,out):
+    from .gpu_binding import verify_cuda_identity
+    verify_cuda_identity(os.environ['LOOP_RESERVED_GPU_UUID'])
     from .inkling_baselines import VLLMFullPrefixOracle, generate_reference, verify_sources
     from loop_spec.phase1.prompts import format_prompt_for_inkling
     report('diagnose',0,1)
@@ -84,12 +131,41 @@ def loopahead_pilot(cfg,root,out):
            lad_confirmation_acceptance=summary['confirmation']['macro_acceptance'])
 
 
+def loopahead_resume(cfg,root,out):
+    job=cfg['comparison'];kind=cfg['model']
+    previous=root/'runs'/job['resume_run'];teacher=previous/'teacher'
+    report('collect',0,1)
+    args=['collect','--prepared',previous/'prepared','--output',teacher,
+          '--model',root/'models'/cfg['local_dir'],'--model-kind',kind,
+          '--xllm',root/'xllm-loop','--max-new',64,'--max-prompt',256,'--resume']
+    if 'contract' not in json.loads((teacher/'manifest.json').read_text()):
+        args+=['--adopt-legacy-provenance',previous/'launch_provenance.json']
+    call('loop_spec.comparison.loopahead_prepare',*args)
+    report('collect',1,1)
+    report('train',0,1)
+    call('loop_spec.comparison.loopahead_train','--teacher',teacher,'--output',out/'head')
+    summary=json.loads((out/'head/summary.json').read_text())
+    report('train',1,1,lad_dev_acceptance=summary['dev']['macro_acceptance'],
+           lad_confirmation_acceptance=summary['confirmation']['macro_acceptance'])
+
+
+def inkling_qpath(cfg,root,out):
+    job=cfg['comparison'];report('qpath',0,len(job['request_ids']))
+    for i,rid in enumerate(job['request_ids']):
+        call('loop_spec.comparison.inkling_qpath_diagnostic','--model',root/'models'/cfg['local_dir'],
+             '--saved-run',root/'runs'/job['saved_run'],'--request-id',rid,'--capacity',256,
+             '--output',out/(rid+'.json'))
+        report('qpath',i+1,len(job['request_ids']))
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--config',required=True);p.add_argument('--out-dir',required=True)
     args=p.parse_args();cfg=json.loads(Path(args.config).read_text());out=Path(args.out_dir)
     out.mkdir(parents=True,exist_ok=True);root=Path(os.environ['LOOP_COMPARE_ROOT'])
     task=cfg['comparison']['task']
-    {'ifm_gate':ifm_gate,'inkling_author_smoke':inkling_authors,'loopahead_pilot':loopahead_pilot}[task](cfg,root,out)
+    {'ifm_gate':ifm_gate,'ifm_author':ifm_author,'inkling_incremental':inkling_incremental,
+     'inkling_qpath':inkling_qpath,'inkling_author_smoke':inkling_authors,
+     'loopahead_pilot':loopahead_pilot,'loopahead_resume':loopahead_resume}[task](cfg,root,out)
 
 
 if __name__=='__main__':main()

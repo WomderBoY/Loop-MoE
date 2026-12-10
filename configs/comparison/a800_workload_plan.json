@@ -6,11 +6,6 @@
       "unit": "stage"
     },
     {
-      "phase": "prepare",
-      "of": 1,
-      "unit": "stage"
-    },
-    {
       "phase": "collect",
       "of": 1,
       "unit": "stage"

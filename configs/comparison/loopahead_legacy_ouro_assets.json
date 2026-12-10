@@ -1,0 +1,50 @@
+{
+  "source": "main docs/assets/a800-migration-2026-12-10/asset-manifest.json",
+  "files": [
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/config.json",
+      "bytes": 2031,
+      "sha256": "a1de2a3e6cfb139c84833990ee2d1f1a9ef9f53be1ceaa8b135acc311a8e3281"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/model-00001-of-00004.safetensors",
+      "bytes": 5359423424,
+      "sha256": "e1d76025173a52f0f33c47f7a3c20e1116cca0a38b0a46f1de13a309e471d389"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/model-00002-of-00004.safetensors",
+      "bytes": 5336697312,
+      "sha256": "d55fb7a5175ec924d3a72fdfe5ec7e68e30253ced920438342541ff2a98534a1"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/model-00003-of-00004.safetensors",
+      "bytes": 5336697248,
+      "sha256": "cfc59876457e11b6264e1682440a882bca37d2729686c850841d2ae2acf5792a"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/model-00004-of-00004.safetensors",
+      "bytes": 1528991264,
+      "sha256": "c455a83be707d2f6b0623cbb83c1d988e3a9df38bb93a6e3e70f45be7e6fc490"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/model.safetensors.index.json",
+      "bytes": 20492,
+      "sha256": "9b4252ba039dba4e4a5ae08d0e488b1361a490701808526ab461634c720b916b"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/tokenizer/special_tokens_map.json",
+      "bytes": 70,
+      "sha256": "431aa39c50202573663aad96e19dd5195091bd03c8e9b95f0dbecbb9c67b95da"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/tokenizer/tokenizer.json",
+      "bytes": 20636512,
+      "sha256": "e0046eb3a1adc60249aa5310d1adfdb7ae5159f4a22126ac44b260fb424ac944"
+    },
+    {
+      "path": "models/IFM__LoopedLM-P1-moe-ouro-500b/tokenizer/tokenizer_config.json",
+      "bytes": 120524,
+      "sha256": "2481b319071cc584e32c57a7e49deef00753a62b4cba52861d663a00f9673c3e"
+    }
+  ]
+}

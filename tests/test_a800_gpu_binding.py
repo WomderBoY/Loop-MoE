@@ -48,7 +48,8 @@ class BindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d); python=root/'envs/ifm/bin/python'
             python.parent.mkdir(parents=True);python.touch()
-            cfg=root/'config.json';cfg.write_text(json.dumps({'model':'ifm_ouro'}))
+            cfg=root/'config.json';cfg.write_text(json.dumps({'model':'ifm_ouro','gpu_role':'decode',
+                'comparison_module':'loop_spec.comparison.workloads','comparison':{'task':'ifm_gate'}}))
             out=root/'out'
             @contextmanager
             def reserve(_):

@@ -8,9 +8,9 @@
   "local_dir": "IFM__LoopedLM-P1-moe-ouro-500b",
   "comparison_module": "loop_spec.comparison.workloads",
   "comparison": {
-    "task": "loopahead_pilot",
-    "limit_per_domain": 20,
-    "max_new_tokens": 64
+    "task": "loopahead_resume",
+    "resume_run": "ca4cea30-551e-4c59-b43c-04ea93d605c0"
   },
-  "launch_suspended": true
+  "launch_suspended": false,
+  "gpu_role": "train"
 }

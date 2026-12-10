@@ -1393,6 +1393,8 @@ class StaticKVDraftRunner:
     def capture_draft_graph(self, k: int, *, warmup: int = 5) -> dict[str, Any]:
         """Capture the entire `k`-step greedy draft rollout into a SINGLE FULL CUDA Graph."""
         k = int(k)
+        if not 1 <= k < self.max_seq_len:
+            raise ValueError(f"Capture k={k} must satisfy 1 <= k < max_seq_len={self.max_seq_len}")
         if self.device.type != "cuda":
             raise RuntimeError("capture_draft_graph requires a CUDA device")
         if k in self._graphs:
@@ -1405,25 +1407,40 @@ class StaticKVDraftRunner:
         cg_draft_probs = torch.zeros((k,), dtype=torch.float32, device=self.device)
         cg_h_last = torch.zeros((1, 1, self.head.model_dim), dtype=self.dtype, device=self.device)
 
-        # Save & restore KV cache slice touched during warmup/capture so caller state is untouched
+        # Capture can be requested lazily while a live accepted prefix already
+        # occupies these slots. Restoring cache_len alone does NOT restore KV.
+        # Save the actual touched rows and restore them even if capture fails.
         saved_len = self.cache_len
-        stream = torch.cuda.Stream(device=self.device)
-        stream.wait_stream(torch.cuda.current_stream(device=self.device))
-        with torch.cuda.stream(stream):
-            for _ in range(warmup):
+        capture_start = min(16, self.max_seq_len - k - 1)
+        capture_end = capture_start + k
+        saved_k = self.k_cache[:, :, :, capture_start:capture_end, :].clone()
+        saved_v = self.v_cache[:, :, :, capture_start:capture_end, :].clone()
+        stream = None
+        try:
+            stream = torch.cuda.Stream(device=self.device)
+            stream.wait_stream(torch.cuda.current_stream(device=self.device))
+            with torch.cuda.stream(stream):
+                for _ in range(warmup):
+                    self._run_k_steps_static_graph_body(
+                        cg_h_in, cg_tok_in, cg_base_pos, k, cg_draft_ids, cg_draft_probs, cg_h_last
+                    )
+            torch.cuda.current_stream(device=self.device).wait_stream(stream)
+            torch.cuda.synchronize(self.device)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
                 self._run_k_steps_static_graph_body(
                     cg_h_in, cg_tok_in, cg_base_pos, k, cg_draft_ids, cg_draft_probs, cg_h_last
                 )
-        torch.cuda.current_stream(device=self.device).wait_stream(stream)
-        torch.cuda.synchronize(self.device)
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            self._run_k_steps_static_graph_body(
-                cg_h_in, cg_tok_in, cg_base_pos, k, cg_draft_ids, cg_draft_probs, cg_h_last
-            )
-        torch.cuda.synchronize(self.device)
-        self.cache_len = saved_len
+            torch.cuda.synchronize(self.device)
+        finally:
+            # A Python failure during warmup can occur after kernels were
+            # queued on the side stream; restore only after those writes finish.
+            if stream is not None:
+                torch.cuda.current_stream(device=self.device).wait_stream(stream)
+            self.k_cache[:, :, :, capture_start:capture_end, :].copy_(saved_k)
+            self.v_cache[:, :, :, capture_start:capture_end, :].copy_(saved_v)
+            self.cache_len = saved_len
 
         entry = {
             "k": k,

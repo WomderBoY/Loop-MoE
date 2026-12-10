@@ -1,0 +1,113 @@
+"""Fail-closed policy; importing this module never imports CUDA."""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import uuid
+
+
+def pin_session_policy(root,policy):
+    """All concurrent runs share one immutable policy, including across branches."""
+    import fcntl
+    digest=hashlib.sha256(json.dumps(policy,sort_keys=True).encode()).hexdigest()
+    directory=Path(root)/'locks';directory.mkdir(parents=True,exist_ok=True)
+    with (directory/'comparison_gpu_policy.lock').open('a+') as fp:
+        fcntl.flock(fp.fileno(),fcntl.LOCK_EX)
+        fp.seek(0);previous=fp.read().strip()
+        if previous and previous!=digest:
+            raise RuntimeError('Another GPU policy is pinned for this comparison session; no pool rotation allowed')
+        if not previous:
+            fp.write(digest+'\n');fp.flush();os.fsync(fp.fileno())
+    return digest
+
+
+def canonical_uuid(value):
+    value=str(value)
+    if value.startswith('GPU-'):value=value[4:]
+    return 'GPU-'+str(uuid.UUID(value))
+
+
+def validate_policy(policy):
+    if policy.get('max_total_gpus')!=4 or set(policy.get('pools',{}))!={'train','decode'}:
+        raise RuntimeError('Require the fixed four-card train/decode policy')
+    pools={}
+    for role,values in policy['pools'].items():
+        if not isinstance(values,list) or not 1<=len(values)<=2:
+            raise RuntimeError('Each role must allow one or two physical GPU UUIDs')
+        if any(not isinstance(v,str) or not v.startswith('GPU-') for v in values):
+            raise RuntimeError('GPU policy requires physical UUIDs, never indices')
+        pools[role]=[canonical_uuid(v) for v in values]
+        if len(set(pools[role]))!=len(values):raise RuntimeError('Duplicate GPU in role')
+    if set(pools['train'])&set(pools['decode']):raise RuntimeError('GPU role pools overlap')
+    return pools
+
+
+def validate_task_role(cfg):
+    module=cfg.get('comparison_module','loop_spec.comparison.inkling_gate')
+    if module not in ('loop_spec.comparison.workloads','loop_spec.comparison.inkling_gate'):
+        raise RuntimeError('Only audited stdlib orchestrators may be launched')
+    task=cfg.get('comparison',{}).get('task')
+    roles={'loopahead_pilot':'train','loopahead_resume':'train','ifm_gate':'decode','ifm_author':'decode',
+           'inkling_incremental':'decode','inkling_qpath':'decode','inkling_author_smoke':'decode','inkling_gate':'decode'}
+    if task not in roles or cfg.get('gpu_role')!=roles[task]:
+        raise RuntimeError('Task is missing/unknown or does not match its GPU role')
+    if module.endswith('inkling_gate') and task!='inkling_gate':
+        raise RuntimeError('Orchestrator/task mismatch')
+    return roles[task]
+
+
+@contextmanager
+def reserve_pool_gpu(cfg):
+    from loop_spec.preflight import reserve_gpu
+    from loop_research.gpu_utils import query_gpus
+    validate_task_role(cfg)
+    path=Path('configs/comparison/a800_gpu_policy.json')
+    policy=json.loads(path.read_text());pools=validate_policy(policy)
+    policy_hash=pin_session_policy(os.environ['LOOP_COMPARE_ROOT'],policy)
+    role=cfg.get('gpu_role')
+    if role not in pools:raise RuntimeError('Declare gpu_role=train or decode')
+    allowed=pools[role]
+    inherited=os.environ.get('CUDA_VISIBLE_DEVICES')
+    if inherited is not None:
+        visible=set(inherited.split(','));gpus=query_gpus()
+        allowed=[v for v in allowed if v in visible or any(g.uuid==v and str(g.index) in visible for g in gpus)]
+    if not allowed:raise RuntimeError('Policy and inherited visibility have no common card')
+    os.environ['CUDA_VISIBLE_DEVICES']=','.join(allowed)
+    try:
+        with reserve_gpu(cfg) as gpu:
+            if gpu['uuid'] not in allowed:raise RuntimeError('Reservation escaped role pool')
+            yield {**gpu,'role':role,'policy_sha256':policy_hash}
+    finally:
+        if inherited is None:os.environ.pop('CUDA_VISIBLE_DEVICES',None)
+        else:os.environ['CUDA_VISIBLE_DEVICES']=inherited
+
+
+def validate_worker_environment(expected):
+    expected=canonical_uuid(expected)
+    if os.environ.get('CUDA_VISIBLE_DEVICES')!=expected:
+        raise RuntimeError('Worker lost its single reserved CUDA_VISIBLE_DEVICES UUID')
+    if os.environ.get('LOOP_RESERVED_GPU_UUID')!=expected:
+        raise RuntimeError('Worker lost the independent expected GPU UUID')
+    return expected
+
+
+def verify_cuda_identity(expected):
+    """Checks in the actual model process before importing model code."""
+    expected=validate_worker_environment(expected)
+    from loop_research.gpu_utils import query_gpus
+    status=next((g for g in query_gpus() if g.uuid==expected),None)
+    if status is None or not status.is_idle:
+        raise RuntimeError('Assigned GPU no longer fully idle before CUDA initialization')
+    import torch
+    if torch.cuda.device_count()!=1:raise RuntimeError('Worker must see exactly one CUDA device')
+    actual=getattr(torch.cuda.get_device_properties(0),'uuid',None)
+    if actual is None or canonical_uuid(actual)!=expected:
+        raise RuntimeError(f'Actual CUDA UUID {actual!s} differs from reservation {expected}')
+    record={'pid':os.getpid(),'expected_uuid':expected,'cuda_visible_devices':os.environ['CUDA_VISIBLE_DEVICES'],
+            'actual_cuda_uuid':canonical_uuid(actual),'logical_cuda_devices':1,'torch_version':torch.__version__}
+    directory=Path(os.environ['LOOP_BINDING_RECORD_DIR']);directory.mkdir(parents=True,exist_ok=True)
+    (directory/f'worker_{os.getpid()}.json').write_text(json.dumps(record,indent=2)+'\n')
+    print('[verified-gpu-binding] '+json.dumps(record,sort_keys=True),flush=True)
+    print('::orx:: '+json.dumps({'m':{'gpu_binding_verified':1}}),flush=True)
+    return record
