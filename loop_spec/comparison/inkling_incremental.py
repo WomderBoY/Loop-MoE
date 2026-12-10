@@ -1,0 +1,513 @@
+"""Experimental eager B1 Inkling cache contexts and native WaveFront backend.
+
+Uses the model's allocated cache tensors exclusively, with simple contiguous
+block tables. No native LLM requests may run concurrently with this backend.
+Native cache/layout guardrails fail closed. GPU parity has NOT been established.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from functools import wraps
+from pathlib import Path
+import time
+from typing import Any
+
+from .inkling_baselines import load_wavefront
+from .inkling_recurrent_primitives import InklingRecurrentPrimitives
+
+
+def _inference_mode(function):
+    """Lazy torch import keeps pure Python branch tests dependency-free."""
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        import torch
+        with torch.inference_mode():
+            return function(*args, **kwargs)
+    return wrapped
+
+
+class NativeB1CacheContext:
+    """Direct B1 metadata over reserved physical pages of native cache owners.
+
+    All recurrent pass owners are already distinct in native Inkling. WaveFront
+    uses ONE coda timeline, matching pinned Parcae WaveFront's coda_base slots.
+    Prefix pages are never recycled in this first eager backend. Absolute slots
+    make attention and short-convolution suffix invalidation unambiguous.
+    """
+    def __init__(self, runner: Any, capacity: int):
+        import torch
+        self.runner, self.capacity = runner, capacity
+        self.device = runner.device
+        self.entries = []
+        owners = runner.vllm_config.compilation_config.static_forward_context
+        for group_list in runner.attn_groups:
+            for group in group_list:
+                builder = group.get_metadata_builder()
+                block_size = group.kernel_block_size or group.kv_cache_spec.block_size
+                blocks = (capacity + block_size - 1) // block_size
+                block_table = torch.arange(blocks, dtype=torch.int32, device=self.device).unsqueeze(0)
+                for name in group.layer_names:
+                    owner = owners[name]
+                    cache = owner.kv_cache
+                    # Native sconv layout [blocks,H,block_size,D], attention
+                    # layout [blocks,block_size,H,2*head_dim]. Do not guess based
+                    # on coincidentally equal dimensions: classify by owner API.
+                    is_conv = hasattr(owner, "stream_ranges")
+                    token_axis = 2 if is_conv else 1
+                    if cache.ndim != 4 or cache.shape[token_axis] != block_size:
+                        raise RuntimeError(f"Unsupported cache layout for {name}: {tuple(cache.shape)}, block_size={block_size}")
+                    if cache.shape[0] < blocks:
+                        raise RuntimeError(f"Insufficient reserved pages for {name}: need {blocks}, have {cache.shape[0]}")
+                    self.entries.append((name, owner, cache, block_size, blocks, token_axis, builder, block_table))
+        if not self.entries:
+            raise RuntimeError("No native cache owners found")
+        self.reset()
+
+    @_inference_mode
+    def reset(self):
+        for _, _, cache, _, blocks, _, _, _ in self.entries:
+            cache[:blocks].zero_()
+
+    @_inference_mode
+    def drop_positions_at_and_after(self, position: int):
+        import torch
+        if not 0 <= position <= self.capacity:
+            raise ValueError("rollback outside reserved capacity")
+        if position == self.capacity:
+            return
+        positions = torch.arange(position, self.capacity, device=self.device, dtype=torch.long)
+        for _, _, cache, size, _, axis, _, _ in self.entries:
+            blocks, offsets = positions // size, positions % size
+            if axis == 1:
+                cache[blocks, offsets] = 0
+            else:
+                cache[blocks, :, offsets, :] = 0
+
+    @contextmanager
+    def forward(self, positions):
+        import torch
+        from vllm.config import set_current_vllm_config
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.forward_context import set_forward_context
+        from vllm.v1.attention.backend import CommonAttentionMetadata
+        q = int(positions.numel())
+        if q < 1:
+            raise ValueError("empty forward")
+        host_positions = positions.tolist()
+        start, end = host_positions[0], host_positions[-1]
+        if host_positions != list(range(start, end + 1)) or end >= self.capacity:
+            raise ValueError("B1 context requires contiguous positions within capacity")
+        q_cpu = torch.tensor([0, q], dtype=torch.int32)
+        seq_cpu = torch.tensor([end + 1], dtype=torch.int32)
+        q_gpu, seq_gpu = q_cpu.to(self.device), seq_cpu.to(self.device)
+        metadata, slot_mappings = {}, {}
+        # Build each group's metadata once; layers sharing the builder receive
+        # the same object. B1 group tables use the owner's actual kernel pages,
+        # so bypass packed runner group->kernel block mapping deliberately.
+        built = {}
+        for name, _, _, size, _, _, builder, table in self.entries:
+            key = id(builder)
+            if key not in built:
+                slots = (positions // size * size + positions % size).to(torch.int64)
+                cm = CommonAttentionMetadata(
+                    query_start_loc=q_gpu, query_start_loc_cpu=q_cpu,
+                    seq_lens=seq_gpu, seq_lens_cpu_upper_bound=seq_cpu,
+                    num_reqs=1, num_actual_tokens=q, max_query_len=q,
+                    max_seq_len=end + 1, block_table_tensor=table,
+                    slot_mapping=slots, positions=positions,
+                    is_prefilling=torch.tensor([q > 1], dtype=torch.bool))
+                built[key] = builder.build(0, cm), slots
+            metadata[name], slot_mappings[name] = built[key]
+        with torch.inference_mode(), set_current_vllm_config(self.runner.vllm_config):
+            with set_forward_context(metadata, self.runner.vllm_config,
+                                     num_tokens=q, cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                                     slot_mapping=slot_mappings,
+                                     is_padding=torch.zeros(q, dtype=torch.bool, device=self.device)):
+                yield
+
+
+class IncrementalWavefrontBlocks:
+    """Actual native P / single R / C, with author's linear-wave rollback.
+
+    Serial token execution respects scalar pass_idx. At a tick's coda endpoints,
+    process final/earlier positions first, then the leading shallow source. This
+    matches shared-coda causal semantics; no shallow prompt recomputation occurs.
+    """
+    def __init__(self, runner: Any, state_module: Any, capacity: int = 256):
+        self.runner, self.types = runner, state_module
+        self.model = runner.model.model
+        self.device = runner.device
+        self.T_total = int(self.model.config.num_loop_passes)
+        if self.T_total != 3:
+            raise ValueError("This Inkling backend requires R=3")
+        if getattr(self.model.config, "loop_share_cache", False):
+            raise ValueError("Independent per-pass KV required")
+        self.cache = NativeB1CacheContext(runner, capacity)
+        self.primitives = InklingRecurrentPrimitives(self.model)
+
+    def _positions(self, start, length=1):
+        import torch
+        return torch.arange(start, start + length, dtype=torch.long, device=self.device)
+
+    def prefill(self, input_ids, T_total, T_draft):
+        import torch
+        if T_total != self.T_total or not 1 <= T_draft < T_total:
+            raise ValueError("Unsupported WaveFront depth")
+        ids = input_ids.flatten()
+        positions = self._positions(0, ids.numel())
+        self.cache.reset()
+        with self.cache.forward(positions):
+            hidden = self.model(positions, self.model.embed_input_ids(ids))
+            if isinstance(hidden, tuple):
+                hidden = hidden[0]
+            logits = self.runner.model.compute_logits(hidden[-1:])[0]
+        state = self.types.WavefrontState(prefix_len=ids.numel(), kv_cache=self.cache,
+                                         T_total=T_total, T_draft=T_draft)
+        return state, logits
+
+    def P_dyn(self, state):
+        import torch
+        for token in state.active_p:
+            positions = self._positions(token.position)
+            with self.cache.forward(positions):
+                ids = torch.tensor([token.token_id], device=self.device, dtype=torch.long)
+                token.hidden = self.primitives.prelude(positions, self.model.embed_input_ids(ids))
+            state.active_r.append(token)
+        state.active_p = []
+        return state, True
+
+    def R_dyn(self, state):
+        from copy import copy
+        ongoing = []
+        # Earlier positions first: all same-depth dependencies are ready before
+        # a later position reaches that depth, even in non-dividing draft cycles.
+        for token in sorted(state.active_r, key=lambda t: t.position):
+            if not token.is_alive:
+                continue
+            with self.cache.forward(token.hidden.positions):
+                self.primitives.advance(token.hidden)
+            token.step += 1
+            if token.step == state.T_total:
+                token.role = "verify"
+                state.active_c.append(token)
+            else:
+                ongoing.append(token)
+                if token.step == state.T_draft:
+                    source = copy(token)
+                    source.hidden = token.hidden.clone()
+                    state.active_c.append(source)
+        state.active_r = ongoing
+        return state, bool(state.active_c)
+
+    def C_multi_dyn(self, state):
+        tokens = sorted(state.active_c, key=lambda t: (t.role != "verify", t.position))
+        logits = []
+        for token in tokens:
+            with self.cache.forward(token.hidden.positions):
+                hidden = self.primitives.coda(token.hidden)
+                logits.append(self.runner.model.compute_logits(hidden)[0])
+        return state, sum(t.role == "verify" for t in tokens), logits
+
+
+@_inference_mode
+def generate_incremental_wavefront(runner, prompt_ids: list[int], *, upstream_root: Path,
+                                   max_new_tokens: int = 16, draft_depth: int = 1,
+                                   eos_token_id: int | None = None, capacity: int = 256):
+    """Callable experimental backend; requires remote parity before speed use."""
+    import torch
+    if not prompt_ids or max_new_tokens < 1:
+        raise ValueError("nonempty prompt and positive budget required")
+    if len(prompt_ids) + max_new_tokens + 1 > capacity:
+        raise ValueError("prompt + generation exceeds cache capacity")
+    scheduler, state_module, policy_module = load_wavefront(upstream_root)
+    blocks = IncrementalWavefrontBlocks(runner, state_module, capacity)
+    policy = policy_module.SsdPolicy(T_total=3, T_draft=draft_depth)
+    torch.cuda.synchronize(runner.device)
+    start = time.perf_counter()
+    tokens, trace = scheduler.generate_wavefront_dynamic(
+        blocks, torch.tensor(prompt_ids, device=runner.device), max_new_tokens,
+        policy, eos_token_id)
+    torch.cuda.synchronize(runner.device)
+    return {"method": "wavefront", "backend": "native_incremental_eager_experimental",
+            "token_ids": tokens, "diagnostic_wall_s": time.perf_counter() - start,
+            "formal_speed_eligible": False,
+            "trace": {"cycles": trace.n_r_calls, "rejections": trace.n_drafts_rejected}}
+
+
+@_inference_mode
+def generate_incremental_ar(runner, prompt_ids: list[int], *, max_new_tokens: int = 16,
+                            eos_token_id: int | None = None, capacity: int = 256):
+    """Matched native eager baseline using the identical direct cache context."""
+    import torch
+    from types import SimpleNamespace
+    if not prompt_ids or max_new_tokens < 1 or len(prompt_ids) + max_new_tokens + 1 > capacity:
+        raise ValueError("Invalid prompt/generation capacity")
+    types = SimpleNamespace(WavefrontState=lambda **kwargs: SimpleNamespace(**kwargs))
+    blocks = IncrementalWavefrontBlocks(runner, types, capacity)
+    torch.cuda.synchronize(runner.device)
+    start = time.perf_counter()
+    state, logits = blocks.prefill(torch.tensor(prompt_ids, device=runner.device), 3, 1)
+    tokens = [int(logits.argmax().item())]
+    while len(tokens) < max_new_tokens and tokens[-1] != eos_token_id:
+        positions = blocks._positions(len(prompt_ids) + len(tokens) - 1)
+        with blocks.cache.forward(positions):
+            ids = torch.tensor([tokens[-1]], dtype=torch.long, device=runner.device)
+            carry = blocks.primitives.prelude(positions, blocks.model.embed_input_ids(ids))
+            for _ in range(3):
+                blocks.primitives.advance(carry)
+            hidden = blocks.primitives.coda(carry)
+            logits = runner.model.compute_logits(hidden)[0]
+        tokens.append(int(logits.argmax().item()))
+    torch.cuda.synchronize(runner.device)
+    return {"method": "ar", "backend": "native_incremental_eager_experimental",
+            "token_ids": tokens, "diagnostic_wall_s": time.perf_counter() - start,
+            "formal_speed_eligible": False}
+
+
+class BranchNode:
+    """One token replica; immutable ancestry plus sparse per-timeline own rows."""
+    def __init__(self, branch, token, position, parent=None):
+        self.branch, self.token, self.position, self.parent = branch, token, position, parent
+        self.carry = None
+        self.rows = {}
+
+    def ancestors(self):
+        chain, parent = [], self.parent
+        while parent is not None:
+            chain.append(parent)
+            parent = parent.parent
+        return reversed(chain)
+
+
+def retain_sparse_nodes(nodes, lanes):
+    """Retain actual and not-yet-initialized lanes' full physical ancestry.
+
+    Logical LoopSpec ancestry is re-rooted after selection. Physical token
+    ancestry must persist until all later depth timelines have been computed.
+    """
+    keep = set()
+    for lane in lanes:
+        node = nodes.get(lane.branch)
+        if node is None:
+            node = nodes.get(lane.parent_branch)
+        while node is not None:
+            keep.add(node.branch)
+            node = node.parent
+    return {branch: node for branch, node in nodes.items() if branch in keep}
+
+
+class IncrementalLoopSpecExecutor:
+    """Official LoopSpec pipeline executor using native sparse branch cache rows.
+
+    At each role, restore only that role's ancestor K/V+sconv rows into the native
+    working pages, execute the current input once, and snapshot its own new rows.
+    Prompt cache remains immutable. Post timelines are keyed by readout depth,
+    matching the author's request.post(endpoint_stages, branch_ids) mapping.
+    This first eager version copies ancestry per role (cost included in timing).
+    """
+    def __init__(self, runner, pipeline, prompt_ids, *, draft_depth=1,
+                 second_step=None, eos_token_id=None, capacity=256):
+        self.runner, self.pipeline = runner, pipeline
+        self.model = runner.model.model
+        self.device = runner.device
+        self.primitives = InklingRecurrentPrimitives(self.model)
+        self.schedule = pipeline.PipelineSchedule(self.primitives.total_depth, draft_depth, second_step)
+        self.cache = NativeB1CacheContext(runner, capacity)
+        self.entries = {entry[0]: entry for entry in self.cache.entries}
+        self.prompt_ids, self.eos = prompt_ids, eos_token_id
+        self.nodes = {}
+        self.role_names = {}
+        core = self.model.loop_core
+        for role, indexes, passes in (
+            ("pre", range(core.start), [0]),
+            ("core", core, range(self.primitives.total_depth)),
+            ("post", range(core.stop, len(self.model.layers)), [0]),
+        ):
+            for pass_idx in passes:
+                names = []
+                for i in indexes:
+                    layer = self.model.layers[i]
+                    names.append(layer.attention._pass_cache(pass_idx)[0])
+                    names.append(layer.conv_states[pass_idx].prefix)
+                if any(name not in self.entries for name in names):
+                    raise RuntimeError(f"Native cache owner missing for {role}/{pass_idx}")
+                self.role_names[role, pass_idx] = names
+        self.cycles = self.rejections = self.q2_acceptances = 0
+        self.first = self._prefill()
+
+    def _positions(self, position, length=1):
+        import torch
+        return torch.arange(position, position + length, dtype=torch.long, device=self.device)
+
+    def _prefill(self):
+        import torch
+        positions = self._positions(0, len(self.prompt_ids))
+        ids = torch.tensor(self.prompt_ids, device=self.device, dtype=torch.long)
+        with self.cache.forward(positions):
+            hidden = self.model(positions, self.model.embed_input_ids(ids))
+            if isinstance(hidden, tuple):
+                hidden = hidden[0]
+            return int(self.runner.model.compute_logits(hidden[-1:])[0].argmax().item())
+
+    def _row(self, name, position):
+        _, _, tensor, size, _, axis, _, _ = self.entries[name]
+        block, offset = divmod(position, size)
+        return tensor[block, offset] if axis == 1 else tensor[block, :, offset, :]
+
+    def _hydrate(self, node, names, endpoint):
+        for ancestor in node.ancestors():
+            for name in names:
+                key = name, endpoint
+                if key not in ancestor.rows:
+                    raise RuntimeError(f"Missing ancestor cache timeline {name}/{endpoint} at pos {ancestor.position}, branch {ancestor.branch}")
+                self._row(name, ancestor.position).copy_(ancestor.rows[key])
+        for name in names:
+            self._row(name, node.position).zero_()
+
+    def _snapshot(self, node, names, endpoint):
+        for name in names:
+            node.rows[name, endpoint] = self._row(name, node.position).clone()
+
+    def should_stop(self, tokens):
+        return self.eos is not None and tokens[-1] == self.eos
+
+    def _get_node(self, lane):
+        if lane.branch not in self.nodes:
+            if lane.parent_branch is not None and lane.parent_branch not in self.nodes:
+                raise RuntimeError("New lane lost its physical parent ancestry")
+            self.nodes[lane.branch] = BranchNode(
+                lane.branch, lane.token, len(self.prompt_ids) + lane.index - 1,
+                self.nodes.get(lane.parent_branch))
+        node = self.nodes[lane.branch]
+        if node.token != lane.token:
+            raise RuntimeError("A branch ID was reused with a different input token")
+        return node
+
+    def forward(self, lanes):
+        import torch
+        results = []
+        self.cycles += 1
+        # Official pipeline preserves parent-before-descendant ordering. Explicit
+        # position ordering here keeps it correct even if supplied lane order
+        # changes; results are returned in the original lane order below.
+        outcomes = {}
+        for lane in sorted(lanes, key=lambda lane: lane.index):
+            node = self._get_node(lane)
+            positions = self._positions(node.position)
+            if node.carry is None:
+                names = self.role_names["pre", 0]
+                self._hydrate(node, names, None)
+                with self.cache.forward(positions):
+                    ids = torch.tensor([node.token], dtype=torch.long, device=self.device)
+                    node.carry = self.primitives.prelude(positions, self.model.embed_input_ids(ids))
+                self._snapshot(node, names, None)
+            if node.carry.depth != lane.stage:
+                raise RuntimeError("Logical stage and native carry depth disagree")
+            for _ in range(self.schedule.step_size):
+                depth = node.carry.depth
+                names = self.role_names["core", depth]
+                self._hydrate(node, names, None)
+                with self.cache.forward(positions):
+                    self.primitives.advance(node.carry)
+                self._snapshot(node, names, None)
+            end = node.carry.depth - 1
+            kind = self.schedule.endpoint_kinds.get(end)
+            prediction, proposed, accepted = 0, False, None
+            if kind:
+                names = self.role_names["post", 0]
+                self._hydrate(node, names, end)
+                with self.cache.forward(positions):
+                    hidden = self.primitives.coda(node.carry)
+                    prediction = int(self.runner.model.compute_logits(hidden)[0].argmax().item())
+                self._snapshot(node, names, end)
+                proposed = kind == "q1" or (kind == "q2" and prediction != lane.first_token)
+                if kind == "final" and lane.first_token is not None:
+                    if prediction == lane.first_token:
+                        accepted = self.schedule.proposal_stage
+                    elif lane.second_token is not None and prediction == lane.second_token:
+                        accepted = self.schedule.second_stage
+                        self.q2_acceptances += 1
+                    else:
+                        self.rejections += 1
+            outcomes[lane.branch] = self.pipeline.PipelineResult(
+                state=lane.branch, prediction=prediction, proposed=proposed,
+                accepted_stage=accepted,
+                proposal_action="argmax" if kind == "q2" and proposed else None)
+        return [outcomes[lane.branch] for lane in lanes]
+
+    def retain_branches(self, lanes, accepted_stage=None):
+        self.nodes = retain_sparse_nodes(self.nodes, lanes)
+
+
+@_inference_mode
+def generate_incremental_loopspec(runner, prompt_ids: list[int], *, upstream_root: Path,
+                                  max_new_tokens: int = 16, draft_depth: int = 1,
+                                  second_step: int | None = None,
+                                  eos_token_id: int | None = None, capacity: int = 256):
+    """Native eager q1/q2 sparse-cache port, experimental until remote parity."""
+    import torch
+    from .inkling_baselines import load_loopspec
+    if not prompt_ids or max_new_tokens < 1 or len(prompt_ids) + max_new_tokens + 1 > capacity:
+        raise ValueError("Invalid prompt/generation capacity")
+    pipeline = load_loopspec(upstream_root)
+    torch.cuda.synchronize(runner.device)
+    start = time.perf_counter()
+    executor = IncrementalLoopSpecExecutor(
+        runner, pipeline, prompt_ids, draft_depth=draft_depth, second_step=second_step,
+        eos_token_id=eos_token_id, capacity=capacity)
+    if executor.should_stop([executor.first]):
+        tokens = [executor.first]
+        executor.retain_branches(())
+    else:
+        tokens = pipeline.continue_pipelined(executor.first, max_new_tokens, executor)
+    torch.cuda.synchronize(runner.device)
+    return {"method": "loopspec", "backend": "native_incremental_eager_experimental",
+            "token_ids": tokens, "diagnostic_wall_s": time.perf_counter() - start,
+            "formal_speed_eligible": False,
+            "trace": {"cycles": executor.cycles, "rejections": executor.rejections,
+                      "q2_acceptances": executor.q2_acceptances}}
+
+
+def main():
+    import argparse
+    import json
+    from .inkling_baselines import VLLMFullPrefixOracle, generate_reference
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--model', required=True)
+    parser.add_argument('--prompt-ids', type=Path, required=True)
+    parser.add_argument('--upstream-root', type=Path, required=True)
+    parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--max-new-tokens', type=int, default=8)
+    parser.add_argument('--max-model-len', type=int, default=1024)
+    parser.add_argument('--capacity', type=int, default=256)
+    parser.add_argument('--eos-token-id', type=int)
+    args = parser.parse_args()
+    prompt = json.loads(args.prompt_ids.read_text())
+    oracle = VLLMFullPrefixOracle(args.model, max_model_len=args.max_model_len)
+    native = generate_reference('ar', oracle, prompt, upstream_root=args.upstream_root,
+                                max_new_tokens=args.max_new_tokens, eos_token_id=args.eos_token_id)
+    rows = {'native_ar': native}
+    # Save every successfully completed mode before attempting the next one.
+    # A later failure leaves the preceding actual streams reviewable.
+    def save():
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(rows, indent=2) + '\n')
+    save()
+    for name, function, extra in (
+        ('incremental_ar', generate_incremental_ar, {}),
+        ('wavefront_d1', generate_incremental_wavefront, {'upstream_root': args.upstream_root}),
+        ('loopspec_q1', generate_incremental_loopspec, {'upstream_root': args.upstream_root}),
+        ('loopspec_q2', generate_incremental_loopspec, {'upstream_root': args.upstream_root, 'second_step': 2}),
+    ):
+        row = function(oracle.runner, prompt, max_new_tokens=args.max_new_tokens,
+                       capacity=args.capacity, eos_token_id=args.eos_token_id, **extra)
+        row['native_ar_parity'] = row['token_ids'] == native['token_ids']
+        rows[name] = row
+        save()
+        print(json.dumps({'mode': name, 'parity': row['native_ar_parity'], 'tokens': row['token_ids']}), flush=True)
+        if not row['native_ar_parity']:
+            raise SystemExit(2)
+
+
+if __name__ == '__main__':
+    main()

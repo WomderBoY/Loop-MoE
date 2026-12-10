@@ -1,14 +1,1 @@
-{
-  "plan": [
-    {
-      "phase": "setup",
-      "of": 1,
-      "unit": "stage"
-    },
-    {
-      "phase": "diagnose",
-      "of": 1,
-      "unit": "stage"
-    }
-  ]
-}
+{"plan": [{"phase": "setup", "of": 1, "unit": "stage"}, {"phase": "author_pilot", "of": 1, "unit": "stage"}]}

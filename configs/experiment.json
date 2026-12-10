@@ -8,21 +8,8 @@
   "local_dir": "IFM__LoopedLM-P1-moe-ouro-500b",
   "comparison_module": "loop_spec.comparison.workloads",
   "comparison": {
-    "task": "ifm_gate",
-    "backend": "graph",
-    "linear_mode": "native",
-    "requests": 3,
-    "max_new_tokens": 32,
-    "q_values": [
-      1,
-      2,
-      3,
-      4,
-      6,
-      8
-    ],
-    "cut_loops": [
-      1
-    ]
+    "task": "ifm_author",
+    "requests": 6,
+    "max_new_tokens": 32
   }
 }
