@@ -11,5 +11,6 @@
     "task": "loopahead_pilot",
     "limit_per_domain": 20,
     "max_new_tokens": 64
-  }
+  },
+  "launch_suspended": true
 }
