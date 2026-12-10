@@ -6,7 +6,7 @@
       "unit": "stage"
     },
     {
-      "phase": "diagnose",
+      "phase": "incremental_pilot",
       "of": 1,
       "unit": "stage"
     }

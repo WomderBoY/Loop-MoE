@@ -113,8 +113,9 @@ class InklingRecurrentPrimitives:
     def coda(self, carry: InklingCarry):
         """Run native coda on copied carry, preserving the recurrent continuation.
 
-        Caller MUST install a depth/branch-specific coda KV+sconv context. Using
-        the same native coda cache for q1/q2/final would corrupt future readouts.
+        Caller installs the author-specific coda KV+sconv timeline: WaveFront
+        shares one causal coda timeline; LoopSpec separates post endpoints and
+        branches. Do not infer timeline semantics from carry.depth alone.
         """
         model = self.model
         if not 1 <= carry.depth <= self.total_depth:

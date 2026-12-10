@@ -1,0 +1,17 @@
+{
+  "task": "generate",
+  "model": "ifm_ouro",
+  "model_path": "$MODEL_DIR/IFM__LoopedLM-P1-moe-ouro-500b",
+  "xllm_loop_dir": "$XLLM_LOOP_DIR",
+  "draft_head": "$STORAGE_BASE/phase3_draft_heads/ifm_ouro/best_draft_head.pt",
+  "backend": "eager",
+  "requests": 6,
+  "max_new_tokens": 32,
+  "capacity": 1024,
+  "methods": ["ar", "lockstep", "wavefront", "loopspec"],
+  "draft_depth": 1,
+  "second_step": 2,
+  "draft_k": 7,
+  "cut_loops": [1],
+  "q_values": [1, 2, 3, 4, 6, 8]
+}
