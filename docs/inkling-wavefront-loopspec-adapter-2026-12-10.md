@@ -1,0 +1,69 @@
+# Inkling WaveFront / LoopSpec 适配进度
+
+本子实验继承 B1 正确基线 f770a77，尚未运行模型。已提供**可执行的全前缀诊断**，尚未完成可用于速度主表的增量后端。没有把 DSpark 或通用 draft wrapper 当作两篇原方法。
+
+## 实现与接口
+
+`loop_spec/comparison/inkling_baselines.py` 直接加载固定官方调度源码，并对所有实际导入文件校验 SHA256。WaveFront 调用 `generate_wavefront_dynamic`；LoopSpec 调用 `continue_pipelined`，保留 q1/q2 分支来源、选择与拒绝逻辑。清单见同目录 `inkling_baselines_manifest.json`。
+
+共享 B1 harness 可调用：
+
+```python
+oracle = VLLMFullPrefixOracle(model_path, max_model_len=1024)
+row = generate_reference(
+    'loopspec', oracle, prompt_token_ids,
+    upstream_root=Path('/data/home/wangbangyuan/loop-compare-a800/upstream'),
+    draft_depth=1, second_step=2, max_new_tokens=16, eos_token_id=eos,
+)
+```
+
+`method` 为 `ar`、`wavefront` 或 `loopspec`。WaveFront 提议深度可取 1、2；LoopSpec 的 R=3 仅允许 K=1，可选 X=2。WaveFront 深度 2 会按作者实现提示非整除但继续运行；LoopSpec K=2 必须拒绝。
+
+Oracle 使用一个 eager、进程内、无 prefix caching 的原生 vLLM Inkling 模型。每次读出临时设定 `num_loop_passes` 并重算完整前缀，运行完整 coda；捕获实际 logits 并检查其 argmax 与原生采样结果一致，异常也恢复原深度和 hook。每次为新请求，attention/sconv 的生命周期均由原生引擎管理。分支保存不可变 token 前缀；拒绝时官方调度器选择剩余分支，下一次读出重建原生请求，不裁剪或复用可能污染的物理 cache。
+
+**这一诊断并非原方法完整移植**：浅层读出时 prompt 和已提交 token 也按浅层重算，而作者使用一次完整深度 prefill，并保留各 token 的增量进度。它验证逻辑控制、分支与完整深度提交，不证明作者 KV 语义、实际增量数值或加速。所有输出 `formal_speed_eligible=false`，时间字段仅为 `diagnostic_wall_s`。随机采样未实现，勿据相同 seed 推断无损。
+
+## A800 检查命令（由主聊天通过统一运行入口执行）
+
+```sh
+source scripts/a800_compare_env.sh
+use_inkling_compare_env
+"$INKLING_PYTHON" -m loop_spec.comparison.inkling_baselines \
+  --upstream-root "$LOOP_COMPARE_ROOT/upstream" --check-sources
+"$INKLING_PYTHON" -m loop_spec.comparison.inkling_baselines \
+  --upstream-root "$LOOP_COMPARE_ROOT/upstream" \
+  --model "$MODEL_DIR/Inkling-2-Mini" --prompt-ids /path/to/token_ids.json \
+  --method loopspec --draft-depth 1 --second-step 2 \
+  --max-new-tokens 16 --eos-token-id EOS_ID --parity \
+  --output /path/to/output/reference.json
+```
+
+`token_ids.json` 是使用同一 tokenizer/chat template 得到的非空整数数组；EOS_ID 使用该配置的真实值。WaveFront 使用 `--method wavefront` 并去掉 `--second-step`。命令不会自动选择 GPU；必须由统一运行入口取得空闲卡锁后调用。不得直接裸 SSH 启动。自然 EOS 与 fixed length 分开测（不传 EOS 即固定长度）。`--parity` 使用同一 oracle 跑全前缀 AR，有分叉则保存结果并以退出码 2 结束。
+
+本分支未修改 `scripts/run_experiment.sh`，不改变固定运行命令。主聊天可将上述 Python 调用放进其已有 A800 tracked runner 的 method dispatch；不能把本节点直接按旧配置启动后当成新比较。
+
+## 必须补齐的增量后端
+
+以下路径均相对于 A800 `/data/home/wangbangyuan/loop-compare-a800`。
+
+1. 官方 WaveFront `upstream/wavefront/src/decoding/blocks.py:43-117` 要求 P、单次 R 与任意深度 C；`scheduler.py:135-231` 每 tick 推进各 token，最终深度验证后级联回滚。现有项目 `loop_spec/phase2/inkling_two_stage_engine.py:711-852` 只把首轮和剩余轮+coda 分开，不能用它替代单次递归执行。
+2. 官方 LoopSpec `upstream/loopspec/sglang_recurrent/loopspec/pipeline.py:132-139` 定义整除约束；`:257-450` 管理 q1/q2 分支、接受来源和保留后代。`executor.py:329-417` 执行 grouped pre/core/post，并保留 state-bank slots。需在 Inkling 补齐实际 state bank 和 branch-local timelines，不能只保存输出 token。
+3. 本机环境 `envs/inkling/lib/python3.12/site-packages/vllm/models/inkling2/nvidia/loop.py:202-255` 的 `_run_layer` 使用 scalar `pass_idx`，选择 `conv_states[pass_idx]`，attention 也接受该标量。可先按 pass 分组串行执行，不必先改内核；但必须 gather/scatter 不同 token 的持久 AttnRes 状态。
+4. 同文件 `:349-374` 每轮恢复 prelude partial/dests，并携带前一轮消息 bank；不可把单一 hidden tensor 当作完整 recurrent state。需要提取 prelude、one-pass、coda 原语，精确保留 stack、num_blocks、bank、inputs 和 aux。
+5. Inkling coda 含 attention 和 sconv，浅层 readout 与完整 readout 需要独立的 depth/branch cache timelines。`nvidia/sconv.py:127-143,176-190` 使用 forward-context 的 cache metadata、query_start 等。要实现分支 fork、提交和拒绝的 KV+sconv 回滚，并用 greedy 与原生 AR 逐 token 验收。完成前不得宣称正式 WaveFront/LoopSpec 基线可运行。
+6. 增量 eager 验收后，先给相同后端的 AR/DSpark/当前方法控制，再考虑 CUDA Graph。全前缀诊断时间不能进入速度排名。
+
+## 已做的验证
+
+本机只做纯 Python 控制流和静态检查：5 项测试通过，覆盖官方 source fingerprints、LoopSpec 整除约束、q1 接受/拒绝、q2 接受后选择正确后代、自然 EOS、长度预算和 WaveFront 非整除调度。WaveFront 测试对 torch/tensor 使用测试替身，只执行作者调度控制流，不是数值测试。未加载权重，未运行训练/推理，未启动实验。A800 的真实 vLLM 动态深度前缀诊断尚需主聊天运行验证。
+
+```sh
+LOOP_COMPARE_UPSTREAM=/path/to/pinned/upstream \
+  python3 -m unittest discover -s tests/comparison -p test_inkling_baselines.py -v
+```
+
+## 已抽取的原生执行原语
+
+`loop_spec/comparison/inkling_recurrent_primitives.py` 进一步提供 `InklingRecurrentPrimitives(loop_model).prelude(positions, embeds)`、`advance(carry)`、`coda(carry)`。它们真实调用原生 `_run_layer`；`advance` 每次只执行一个同深度 token 组的一轮，`InklingCarry.clone/select` 复制或选择完整 AttnRes carry（stack、prelude、bank、inputs），并非仅复制 hidden。coda 在复制的 carry 上执行，不破坏 recurrent continuation。
+
+这些原语必须在正确配置的原生 vLLM forward context 中调用。它们不负责分配/分叉/回滚物理 KV+sconv，也没有集成成完整增量生成器。每轮末预先生成 coda-ready mix，下一轮恢复 prelude_dests，因此只改变原生中随后被丢弃的 mix；这点仍需远端数值验收。没有宣称本机静态检查等价于数值通过。
