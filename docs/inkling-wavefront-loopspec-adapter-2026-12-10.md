@@ -163,3 +163,11 @@ reset、后缀回滚、稀疏 `_row`/hydrate/snapshot 和 q-path prefix 快照/�
 `cache.snapshot_prefix(length, names=None)` 与 `restore_prefix(snapshot, names=None)` 支持显式、校验过的 owner 子集，避免复制无关的 pre/core 缓存。缺失 endpoint 或选中 owner 时直接失败。同步包含 root 已确认的 `layer.attn` 模块访问修正，没有重复添加其 constructor 测试。
 
 17 项 CPU 检查通过，新增实际 prefill 控制流和实际 post hydrate 测试，验证三种 prompt 深度区别、q1/q2 endpoint 集合、一次 prelude/各 core 执行次数、恢复先于祖先行、快照不别名以及缺失 endpoint 不写缓存。未运行模型或 CUDA；数值正确性由 root 后续验收。
+
+## 同请求 64-token 扩测
+
+短检查通过后，`inkling_author_evaluation.py` 读取当前方法运行的冻结原始请求、文本哈希和 AR/当前方法输出；只取原来 6 条 eval 请求，不使用 calibration 请求。复用同一 formatter，校验原有 prompt 长度，并保存新 token-ID 哈希。原运行未保存 token-ID 哈希，因此这项历史身份限制仍会记录。
+
+WaveFront 测 depth1/2，LoopSpec 测 q1-only/q1+q2；各自包含原生 eager 增量 AR 与同算子 primitive AR。采用 checkpoint 原生 EOS200006 和64-token上限。每次完成生成就写文件，保留首处分叉、token流、拒绝次数与实际生成 wall time。新的生成总耗时包含 cache metadata 和 prefill；不能与现有 CUDA graph 当前方法的 decode-only 指标直接做正式加速比。
+
+入口使用共享 `workloads` 调度器和 `bound_worker` 身份核验；配置任务名 `inkling_author_eval`，不创建新环境、不训练草稿头、不运行 DSpark。固定物理 GPU3/4/6 白名单保持不变，每个进程只看见其中一张已验证空闲的卡。
