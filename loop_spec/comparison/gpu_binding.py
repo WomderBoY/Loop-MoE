@@ -93,7 +93,7 @@ def validate_task_role(cfg):
         raise RuntimeError('Only audited stdlib orchestrators may be launched')
     task=cfg.get('comparison',{}).get('task')
     roles={'loopahead_pilot':'train','loopahead_resume':'train','ifm_gate':'decode','ifm_author':'decode',
-           'inkling_incremental':'decode','inkling_qpath':'decode','inkling_author_smoke':'decode','inkling_gate':'decode'}
+           'inkling_incremental':'decode','inkling_author_eval':'decode','inkling_qpath':'decode','inkling_author_smoke':'decode','inkling_gate':'decode'}
     if task not in roles or cfg.get('gpu_role')!=roles[task]:
         raise RuntimeError('Task is missing/unknown or does not match its GPU role')
     if module.endswith('inkling_gate') and task!='inkling_gate':
@@ -112,7 +112,7 @@ def reserve_pool_gpu(cfg):
         job=cfg.get('comparison',{})
         if cfg.get('model')!='inkling' or cfg.get('gpu_role')!='decode':
             raise RuntimeError('Only Inkling decoding is enabled in this experiment round')
-        if job.get('task') not in ('inkling_incremental','inkling_qpath','inkling_gate'):
+        if job.get('task') not in ('inkling_incremental','inkling_author_eval','inkling_qpath','inkling_gate'):
             raise RuntimeError('Task is outside the reduced Inkling experiment scope')
         if job.get('task')=='inkling_gate' and set(job.get('modes',[]))-{'ar','ours_fine7'}:
             raise RuntimeError('Only the current method and AR control are enabled; DSpark is excluded')

@@ -158,13 +158,25 @@ def inkling_qpath(cfg,root,out):
         report('qpath',i+1,len(job['request_ids']))
 
 
+def inkling_author_eval(cfg,root,out):
+    job=cfg['comparison']
+    saved=json.loads((root/'runs'/job['source_run']/'ar.json').read_text())['rows']
+    report('author_evaluation',0,len(saved)*len(job['methods'])*job.get('repeats',1))
+    call('loop_spec.comparison.inkling_author_evaluation',
+         '--model',root/'models'/cfg['local_dir'],
+         '--source-run',root/'runs'/job['source_run'],
+         '--upstream-root',root/'upstream','--methods',*job['methods'],
+         '--max-new-tokens',job['max_new_tokens'],'--repeats',job.get('repeats',1),
+         '--capacity',256,'--output',out/'inkling_author_evaluation.json')
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--config',required=True);p.add_argument('--out-dir',required=True)
     args=p.parse_args();cfg=json.loads(Path(args.config).read_text());out=Path(args.out_dir)
     out.mkdir(parents=True,exist_ok=True);root=Path(os.environ['LOOP_COMPARE_ROOT'])
     task=cfg['comparison']['task']
     {'ifm_gate':ifm_gate,'ifm_author':ifm_author,'inkling_incremental':inkling_incremental,
-     'inkling_qpath':inkling_qpath,'inkling_author_smoke':inkling_authors,
+     'inkling_qpath':inkling_qpath,'inkling_author_eval':inkling_author_eval,'inkling_author_smoke':inkling_authors,
      'loopahead_pilot':loopahead_pilot,'loopahead_resume':loopahead_resume}[task](cfg,root,out)
 
 
