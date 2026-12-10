@@ -11,5 +11,6 @@
     "task": "inkling_incremental",
     "reference_run": "ec0bf03e-bbc4-4cd0-94c3-7838141afe32",
     "max_new_tokens": 8
-  }
+  },
+  "launch_suspended": true
 }
