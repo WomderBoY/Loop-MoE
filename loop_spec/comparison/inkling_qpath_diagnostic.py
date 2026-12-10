@@ -104,10 +104,7 @@ def teacher_forced_qpath(runner, prompt_ids, teacher_ids, *, capacity=512, candi
         hidden = model(positions, model.embed_input_ids(ids))
         if isinstance(hidden, tuple): hidden = hidden[0]
         first_logits = runner.model.compute_logits(hidden[-1:])[0].float().cpu()
-    snapshot = {}
-    for name, _, tensor, size, _, _, _, _ in cache.entries:
-        count = (len(prompt_ids) + size - 1) // size
-        snapshot[name] = tensor[:count].clone()
+    snapshot = cache.snapshot_prefix(len(prompt_ids))
     paths, audits = {}, {}
     # Input teacher token i predicts teacher token i+1; first logits came from
     # the original prompt. Never include an already divergent generated token.
@@ -116,9 +113,7 @@ def teacher_forced_qpath(runner, prompt_ids, teacher_ids, *, capacity=512, candi
         ('q8_decode', 8, 8, False), ('q1_primitives', 1, None, True),
     ):
         cache.reset()
-        for owner_name, _, tensor, _, _, _, _, _ in cache.entries:
-            saved = snapshot[owner_name]
-            tensor[:saved.shape[0]].copy_(saved)
+        cache.restore_prefix(snapshot)
         rows, metadata = [first_logits], []
         with decode_threshold(cache, threshold):
             for offset in range(0, len(teacher_ids) - 1, chunk):

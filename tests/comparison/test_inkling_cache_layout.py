@@ -5,7 +5,8 @@ import unittest
 
 from loop_spec.comparison.inkling_incremental import (
     BranchNode, IncrementalLoopSpecExecutor, cache_token_row, clear_cache_rows,
-    native_cache_token_axis, validate_kernel_page_stride,
+    native_cache_token_axis, validate_kernel_page_stride, reserve_group_pages,
+    kernel_page_range, NativeB1CacheContext,
 )
 
 
@@ -25,11 +26,11 @@ class Row:
 class Tensor4D:
     """A strided-view-independent index oracle backed by explicit coordinates."""
     ndim = 4
-    def __init__(self, token_axis, block_size=3, heads=2, width=2):
+    def __init__(self, token_axis, block_size=3, heads=2, width=2, num_blocks=2):
         self.axis = token_axis
-        self.shape = (2, block_size, heads, width) if token_axis == 1 else (2, heads, block_size, width)
+        self.shape = (num_blocks, block_size, heads, width) if token_axis == 1 else (num_blocks, heads, block_size, width)
         self.data = dict.fromkeys(itertools.product(*(range(x) for x in self.shape)), 0)
-        for pos in range(2 * block_size):
+        for pos in range(num_blocks * block_size):
             row = self.row(pos // block_size, pos % block_size)
             for j, key in enumerate(row.keys): self.data[key] = 100 * (pos + 1) + j
     def row(self, block, offset):
@@ -39,6 +40,9 @@ class Tensor4D:
             keys = [(block, h, offset, c) for h in range(self.shape[1]) for c in range(self.shape[3])]
         return Row(self.data, keys)
     def __getitem__(self, index):
+        if isinstance(index, slice):
+            blocks = range(*index.indices(self.shape[0]))
+            return Row(self.data, [key for key in self.data if key[0] in blocks])
         if len(index) == 2: return self.row(index[0], index[1])
         self.assert_full_slices(index)
         return self.row(index[0], index[2])
@@ -81,6 +85,7 @@ class CacheLayoutTests(unittest.TestCase):
                 before = [tensor.row(p // 3, p % 3).values for p in range(6)]
                 executor = object.__new__(IncrementalLoopSpecExecutor)
                 executor.entries = {'cache': ('cache', None, tensor, 3, 2, axis, None, None)}
+                executor.cache = types.SimpleNamespace(page_ranges={'cache': {'kernel_base': 0}})
                 root = BranchNode(0, 10, 1)
                 executor._snapshot(root, ['cache'], None)
                 # Snapshot must be isolated from the writable native work page.
@@ -97,6 +102,69 @@ class CacheLayoutTests(unittest.TestCase):
                 self.assertEqual(tensor.row(0, 0).values, before[0])
                 self.assertEqual(tensor.row(0, 1).values, before[1])
                 for p in range(2, 6): self.assertEqual(tensor.row(p // 3, p % 3).values, [0, 0, 0, 0])
+
+
+class SharedPagePoolTests(unittest.TestCase):
+    def fixture(self):
+        def group(gid):
+            return types.SimpleNamespace(kv_cache_group_id=gid,
+                                         kv_cache_spec=types.SimpleNamespace(block_size=4))
+        groups = [[group(0), group(0)], [group(1)]]
+        kv_groups = [types.SimpleNamespace(block_size=4, host_resident=False) for _ in range(2)]
+        return groups, kv_groups
+
+    def test_same_group_reuses_ids_different_groups_reserve_disjoint_ranges(self):
+        groups, native = self.fixture()
+        plans = reserve_group_pages(groups, native, capacity=6, num_blocks=5)
+        self.assertEqual((plans[0]['manager_base'], plans[0]['manager_end']), (1, 3))
+        self.assertEqual((plans[1]['manager_base'], plans[1]['manager_end']), (3, 5))
+        # Manager 4-token pages viewed as 2-token kernel pages need exact
+        # translation of physical IDs as well as token-slot addresses.
+        pages = kernel_page_range(plans[1], kernel_size=2, capacity=6)
+        self.assertEqual((pages['kernel_base'], pages['kernel_end']), (6, 9))
+        self.assertEqual(pages['kernel_base'] * 2 + 5, 17)
+        with self.assertRaisesRegex(RuntimeError, 'pool capacity insufficient'):
+            reserve_group_pages(groups, native, capacity=6, num_blocks=4)
+        groups[0][0].kv_cache_group_id = 1
+        with self.assertRaisesRegex(RuntimeError, 'group IDs disagree'):
+            reserve_group_pages(groups, native, capacity=6, num_blocks=10)
+
+    def test_aliased_group_views_reset_write_snapshot_restore_and_rollback(self):
+        # Both group views deliberately alias exactly the same backing bytes,
+        # as KVCacheTensor overlay permits. Per-group physical IDs must isolate.
+        for axis in (1, 2):
+            with self.subTest(axis=axis):
+                tensor = Tensor4D(axis, block_size=2, num_blocks=5)
+                ctx = object.__new__(NativeB1CacheContext)
+                ctx.capacity = 4
+                ctx.page_ranges = {'a': {'kernel_base': 1, 'kernel_end': 3},
+                                   'b': {'kernel_base': 3, 'kernel_end': 5}}
+                ctx.entries = [(n, None, tensor, 2, 2, axis, None, None) for n in ('a', 'b')]
+                null_before = tensor[0:1].values
+                # Use the actual reset implementation without its torch-only
+                # inference decorator: operations here are CPU coordinate views.
+                NativeB1CacheContext.reset.__wrapped__(ctx)
+                self.assertEqual(tensor[0:1].values, null_before)
+                row_a = cache_token_row(tensor, 2, axis, 0, base_block=1)
+                row_b = cache_token_row(tensor, 2, axis, 0, base_block=3)
+                row_a.copy_(Row(values=[11, 12, 13, 14]))
+                row_b.copy_(Row(values=[21, 22, 23, 24]))
+                self.assertEqual(row_a.values, [11, 12, 13, 14])
+                saved = NativeB1CacheContext.snapshot_prefix.__wrapped__(ctx, 2)
+                self.assertEqual(saved['a']['kernel_base'], 1)
+                self.assertEqual(saved['b']['kernel_base'], 3)
+                row_a.zero_()
+                self.assertEqual(row_b.values, [21, 22, 23, 24])
+                NativeB1CacheContext.restore_prefix.__wrapped__(ctx, saved)
+                self.assertEqual(row_a.values, [11, 12, 13, 14])
+                self.assertEqual(row_b.values, [21, 22, 23, 24])
+                # Rollback only a's reserved suffix; b must remain untouched.
+                clear_cache_rows(tensor, axis, [1, 2, 2], [1, 0, 1])
+                self.assertEqual(row_a.values, [11, 12, 13, 14])
+                self.assertEqual(row_b.values, [21, 22, 23, 24])
+                saved['a']['kernel_base'] = 0
+                with self.assertRaisesRegex(RuntimeError, 'physical page range differs'):
+                    NativeB1CacheContext.restore_prefix.__wrapped__(ctx, saved)
 
 
 if __name__ == '__main__': unittest.main()

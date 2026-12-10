@@ -145,3 +145,13 @@ A800 的真实构造错误揭示此前将 attention 视作 `[B,N,H,C]` 的假设
 因此 native attention、额外 pass cache 与 sconv 全部使用 token_axis=2，按 owner 的 heads/packed-width 和 block_size 严格验证，不根据尺寸猜轴（heads==block_size 时也不会歧义）。独立的 interleaved kernel-page stride guard 保持生效。运行输出新增每层 shape、stride、token_axis、kernel block stride 记录。
 
 统一的 `cache_token_row` 与 `clear_cache_rows` 用于 sparse snapshot/hydrate 和 WaveFront rollback。新增 CPU 坐标存储测试覆盖显式 BNHC/BHNC 两种 helper 布局，真实 snapshot 不别名、祖先恢复、跨块 suffix 清零与 cutoff 前所有 head/channel 保留。native 构造仅接受已由安装源码确认的 BHNC；12 项纯 Python 测试通过，远端数值验收待 root 重新运行。
+
+## Shared-pool 页覆盖修复
+
+安装版 `vllm/v1/kv_cache_interface.py:631-641` 明确不同 KV cache group 的 tensor view 可以覆盖同一字节，前提是同一个物理 block ID 同时只属于一个 group；`v1/core/kv_cache_utils.py:1150-1154` 确认所有设备 group 从一个共享池取 ID。此前每组都使用从 0 开始的 block table 会破坏此前提，产生跨层/跨组缓存覆盖。它与 BHNC 逻辑轴是否正确是两个不同问题。
+
+新的 `reserve_group_pages` 按真实 `kv_cache_group_id` 分配互不重叠的 manager block 区间，同一 group 的所有 owner 共用该区间。区间从 1 起步，保留原生 `block_pool.py:161-165` 的 null block 0。按 manager block_size 与 kernel block_size 的整除比例转换 kernel page 基址，slot mapping 使用 `base_kernel * kernel_size + absolute_position`。构造时检查共享池总容量及各 owner view 的实际 page 上界，原 interleaved-stride guard 保留。
+
+reset、后缀回滚、稀疏 `_row`/hydrate/snapshot 和 q-path prefix 快照/恢复全部使用实际基址；不再操作 tensor 的前若干页。输出记录 group ID、manager/kernel 区间、形状与 stride。q-path metadata audit 还记录真实 block table。未修改 recurrent primitives。
+
+14 项 CPU 测试通过，其中新增共享存储测试让两个 group view 故意引用同一字典坐标页，检查 group 写入/重置/快照恢复/后缀回滚互不覆盖、null page 保留、manager→kernel 比例映射与物理容量越界。修复是否恢复真实生成一致性仍待 root 在正确绑定的 GPU 上验收；本 delegate 未启动模型或 CUDA。

@@ -38,6 +38,50 @@ def validate_kernel_page_stride(group):
             "do not bypass native packed-page mapping.")
 
 
+def reserve_group_pages(attn_groups, kv_groups, capacity, num_blocks):
+    """Reserve distinct manager-block IDs in vLLM's SHARED device page pool.
+
+    KVCacheTensor groups overlay bytes (kv_cache_interface.py:631-641). Only
+    owners within the same kv_cache_group_id may share a physical block table.
+    Block zero is kept reserved, matching native BlockPool's null convention.
+    """
+    if capacity <= 0:
+        raise ValueError("Cache capacity must be positive")
+    plans, cursor = {}, 1
+    for outer_id, groups in enumerate(attn_groups):
+        for group in groups:
+            gid = getattr(group, "kv_cache_group_id", outer_id)
+            if gid != outer_id or not 0 <= gid < len(kv_groups):
+                raise RuntimeError("Attention group and native KV group IDs disagree")
+            native = kv_groups[gid]
+            if getattr(native, "host_resident", False):
+                raise RuntimeError("Native B1 context requires device-resident cache groups")
+            manager_size = native.block_size
+            if group.kv_cache_spec.block_size != manager_size:
+                raise RuntimeError("Native manager/attention-group block sizes disagree")
+            if gid not in plans:
+                count = (capacity + manager_size - 1) // manager_size
+                if cursor + count > num_blocks:
+                    raise RuntimeError(
+                        f"Shared KV pool capacity insufficient: group {gid} needs "
+                        f"manager blocks [{cursor},{cursor + count}), pool has {num_blocks}")
+                plans[gid] = {"kv_cache_group_id": gid, "manager_base": cursor,
+                              "manager_end": cursor + count, "manager_block_size": manager_size}
+                cursor += count
+    return plans
+
+
+def kernel_page_range(plan, kernel_size, capacity):
+    manager_size = plan["manager_block_size"]
+    if kernel_size <= 0 or manager_size % kernel_size:
+        raise RuntimeError("Kernel block size must divide native manager block size")
+    ratio = manager_size // kernel_size
+    base = plan["manager_base"] * ratio
+    count = (capacity + kernel_size - 1) // kernel_size
+    return {**plan, "kernel_base": base, "kernel_end": base + count,
+            "kernel_block_size": kernel_size}
+
+
 def native_cache_token_axis(owner, cache, block_size):
     """Pinned vLLM exposes logical [B,H,N,C] views for every cache owner.
 
@@ -56,9 +100,10 @@ def native_cache_token_axis(owner, cache, block_size):
     return 2
 
 
-def cache_token_row(cache, block_size, token_axis, position):
+def cache_token_row(cache, block_size, token_axis, position, base_block=0):
     """Return a writable [heads,channels] row under an explicit layout contract."""
     block, offset = divmod(position, block_size)
+    block += base_block
     if token_axis == 1:
         return cache[block, offset]
     if token_axis == 2:
@@ -90,28 +135,37 @@ class NativeB1CacheContext:
         self.device = runner.device
         self.entries = []
         self.layout_audit = []
+        self.page_ranges = {}
+        group_plans = reserve_group_pages(
+            runner.attn_groups, runner.kv_cache_config.kv_cache_groups,
+            capacity, runner.kv_cache_config.num_blocks)
         owners = runner.vllm_config.compilation_config.static_forward_context
-        for group_list in runner.attn_groups:
+        for outer_id, group_list in enumerate(runner.attn_groups):
             for group in group_list:
                 validate_kernel_page_stride(group)
                 builder = group.get_metadata_builder()
                 block_size = group.kernel_block_size or group.kv_cache_spec.block_size
                 blocks = (capacity + block_size - 1) // block_size
-                block_table = torch.arange(blocks, dtype=torch.int32, device=self.device).unsqueeze(0)
+                gid = getattr(group, "kv_cache_group_id", outer_id)
+                page_range = kernel_page_range(group_plans[gid], block_size, capacity)
+                base, end = page_range["kernel_base"], page_range["kernel_end"]
+                block_table = torch.arange(base, end, dtype=torch.int32, device=self.device).unsqueeze(0)
                 for name in group.layer_names:
                     owner = owners[name]
                     cache = owner.kv_cache
                     # Logical BHNC for BOTH attention and sconv, independent
                     # of LBNHC versus other physical stride layouts.
                     token_axis = native_cache_token_axis(owner, cache, block_size)
-                    if cache.shape[0] < blocks:
-                        raise RuntimeError(f"Insufficient reserved pages for {name}: need {blocks}, have {cache.shape[0]}")
+                    if cache.shape[0] < end:
+                        raise RuntimeError(f"Insufficient physical pages for {name}: need [{base},{end}), have {cache.shape[0]}")
+                    self.page_ranges[name] = page_range
                     self.entries.append((name, owner, cache, block_size, blocks, token_axis, builder, block_table))
                     self.layout_audit.append({
                         "owner": name, "owner_class": type(owner).__name__,
                         "shape": list(cache.shape), "strides": list(cache.stride()),
                         "token_axis": token_axis, "kernel_block_size": block_size,
                         "kernel_block_stride": group.kernel_block_stride,
+                        **page_range,
                     })
         if not self.entries:
             raise RuntimeError("No native cache owners found")
@@ -119,8 +173,9 @@ class NativeB1CacheContext:
 
     @_inference_mode
     def reset(self):
-        for _, _, cache, _, blocks, _, _, _ in self.entries:
-            cache[:blocks].zero_()
+        for name, _, cache, _, _, _, _, _ in self.entries:
+            pages = self.page_ranges[name]
+            cache[pages["kernel_base"]:pages["kernel_end"]].zero_()
 
     @_inference_mode
     def drop_positions_at_and_after(self, position: int):
@@ -130,9 +185,31 @@ class NativeB1CacheContext:
         if position == self.capacity:
             return
         positions = torch.arange(position, self.capacity, device=self.device, dtype=torch.long)
-        for _, _, cache, size, _, axis, _, _ in self.entries:
-            blocks, offsets = positions // size, positions % size
+        for name, _, cache, size, _, axis, _, _ in self.entries:
+            blocks, offsets = positions // size + self.page_ranges[name]["kernel_base"], positions % size
             clear_cache_rows(cache, axis, blocks, offsets)
+
+    @_inference_mode
+    def snapshot_prefix(self, length):
+        if not 0 <= length <= self.capacity:
+            raise ValueError("Prefix snapshot outside context capacity")
+        snapshot = {}
+        for name, _, cache, size, _, _, _, _ in self.entries:
+            base = self.page_ranges[name]["kernel_base"]
+            count = (length + size - 1) // size
+            snapshot[name] = {"kernel_base": base, "blocks": count,
+                              "pages": cache[base:base + count].clone()}
+        return snapshot
+
+    @_inference_mode
+    def restore_prefix(self, snapshot):
+        for name, _, cache, _, _, _, _, _ in self.entries:
+            saved = snapshot[name]
+            base, count = saved["kernel_base"], saved["blocks"]
+            pages = self.page_ranges[name]
+            if base != pages["kernel_base"] or base + count > pages["kernel_end"]:
+                raise RuntimeError("Snapshot physical page range differs from current context")
+            cache[base:base + count].copy_(saved["pages"])
 
     @contextmanager
     def forward(self, positions, *, audit=None):
@@ -157,9 +234,10 @@ class NativeB1CacheContext:
         # so bypass packed runner group->kernel block mapping deliberately.
         built = {}
         for name, _, _, size, _, _, builder, table in self.entries:
-            key = id(builder)
+            base = self.page_ranges[name]["kernel_base"]
+            key = id(builder), base
             if key not in built:
-                slots = (positions // size * size + positions % size).to(torch.int64)
+                slots = (positions + base * size).to(torch.int64)
                 cm = CommonAttentionMetadata(
                     query_start_loc=q_gpu, query_start_loc_cpu=q_cpu,
                     seq_lens=seq_gpu, seq_lens_cpu_upper_bound=seq_cpu,
@@ -179,8 +257,8 @@ class NativeB1CacheContext:
                 seen.add(id(builder))
                 md = metadata[name]
                 item = {"example_layer": name, "builder": type(builder).__name__,
-                        "block_size": size}
-                for field in ("slot_mapping", "query_start", "seq_idx", "query_lens_cpu",
+                        "block_size": size, **self.page_ranges[name]}
+                for field in ("block_table", "block_table_tensor", "slot_mapping", "query_start", "seq_idx", "query_lens_cpu",
                               "seq_lens_cpu", "num_decode_reqs", "num_prefill_reqs",
                               "num_decode_tokens", "num_prefill_tokens"):
                     value = getattr(md, field, None)
@@ -420,7 +498,8 @@ class IncrementalLoopSpecExecutor:
 
     def _row(self, name, position):
         _, _, tensor, size, _, axis, _, _ = self.entries[name]
-        return cache_token_row(tensor, size, axis, position)
+        base = self.cache.page_ranges[name]["kernel_base"]
+        return cache_token_row(tensor, size, axis, position, base)
 
     def _hydrate(self, node, names, endpoint):
         for ancestor in node.ancestors():
