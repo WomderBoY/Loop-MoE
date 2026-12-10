@@ -10,7 +10,7 @@
   "comparison": {
     "task": "ifm_gate",
     "backend": "graph",
-    "linear_mode": "native",
+    "linear_mode": "rowwise",
     "requests": 3,
     "max_new_tokens": 32,
     "q_values": [
@@ -23,6 +23,7 @@
     ],
     "cut_loops": [
       1
-    ]
+    ],
+    "localize_first": true
   }
 }

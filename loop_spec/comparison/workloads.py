@@ -18,6 +18,14 @@ def call(module, *args):
 
 def ifm_gate(cfg,root,out):
     job=cfg['comparison']; kind=cfg['model']
+    if job.get('localize_first'):
+        report('localize',0,1)
+        call('loop_spec.comparison.ifm_baselines','--task','localize','--model',kind,
+             '--model-path',root/'models'/cfg['local_dir'],
+             '--xllm-loop-dir',root/'xllm-loop','--out-dir',out/'localization',
+             '--backend','eager','--requests',job['requests'],'--q-values',*job['q_values'],
+             '--cut-loops',*job['cut_loops'],'--native-reference')
+        report('localize',1,1)
     report('diagnose',0,1)
     call('loop_spec.comparison.ifm_baselines','--model',kind,
          '--model-path',root/'models'/cfg['local_dir'],
@@ -35,6 +43,38 @@ def ifm_gate(cfg,root,out):
                     exact+=value['vs_ar']['exact'];total+=1
     report('diagnose',1,1,min_exact_rate=exact/total if total else 0,
            divergent_comparisons=total-exact)
+
+
+def ifm_author(cfg,root,out):
+    report('author_pilot',0,1)
+    kind=cfg['model']
+    effective=json.loads(Path('configs/comparison/ifm_ouro_author_pilot.json').read_text())
+    effective.update(model=kind,model_path=str(root/'models'/cfg['local_dir']),
+                     xllm_loop_dir=str(root/'xllm-loop'),
+                     draft_head=str(root/'artifacts/phase3_draft_heads'/kind/'best_draft_head.pt'),
+                     requests=cfg['comparison']['requests'],max_new_tokens=cfg['comparison']['max_new_tokens'])
+    path=out/'author_effective_config.json';path.write_text(json.dumps(effective,indent=2)+'\n')
+    call('loop_spec.comparison.ifm_baselines','--config',path,'--out-dir',out)
+    data=json.loads((out/'ifm_author_pilot.json').read_text())
+    outputs=[v for r in data['requests'] for k,v in r['outputs'].items() if k!='ar']
+    exact=sum(v['vs_ar']['exact'] for v in outputs)
+    fidelity=sum(r['outputs']['ar']['vs_static_q1_ar']['exact'] for r in data['requests'])/len(data['requests'])
+    report('author_pilot',1,1,min_exact_rate=exact/len(outputs),divergent_comparisons=len(outputs)-exact,
+           backend_ar_fidelity_rate=fidelity)
+
+
+def inkling_incremental(cfg,root,out):
+    report('incremental_pilot',0,1)
+    source=root/'runs'/cfg['comparison']['reference_run']/'inkling_author_smoke.json'
+    prompt=json.loads(source.read_text())['prompt_token_ids']
+    ids=out/'prompt_ids.json';ids.write_text(json.dumps(prompt)+'\n')
+    call('loop_spec.comparison.inkling_incremental','--model',root/'models'/cfg['local_dir'],
+         '--prompt-ids',ids,'--upstream-root',root/'upstream',
+         '--max-new-tokens',cfg['comparison']['max_new_tokens'],'--capacity',256,
+         '--output',out/'inkling_incremental_pilot.json')
+    result=json.loads((out/'inkling_incremental_pilot.json').read_text())
+    report('incremental_pilot',1,1,min_exact_rate=min(float(v['native_ar_parity']) for k,v in result.items() if k!='native_ar'),
+           divergent_comparisons=sum(not v['native_ar_parity'] for k,v in result.items() if k!='native_ar'))
 
 
 def inkling_authors(cfg,root,out):
@@ -89,7 +129,8 @@ def main():
     args=p.parse_args();cfg=json.loads(Path(args.config).read_text());out=Path(args.out_dir)
     out.mkdir(parents=True,exist_ok=True);root=Path(os.environ['LOOP_COMPARE_ROOT'])
     task=cfg['comparison']['task']
-    {'ifm_gate':ifm_gate,'inkling_author_smoke':inkling_authors,'loopahead_pilot':loopahead_pilot}[task](cfg,root,out)
+    {'ifm_gate':ifm_gate,'ifm_author':ifm_author,'inkling_incremental':inkling_incremental,
+     'inkling_author_smoke':inkling_authors,'loopahead_pilot':loopahead_pilot}[task](cfg,root,out)
 
 
 if __name__=='__main__':main()

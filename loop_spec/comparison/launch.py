@@ -30,6 +30,10 @@ def main():
         raise ValueError('Comparison entry must be in the committed comparison package')
     if not executable.is_file():
         raise FileNotFoundError(executable)
+    child_env = os.environ.copy()
+    child_env['PATH'] = str(executable.parent) + os.pathsep + child_env.get('PATH','')
+    if env_kind == 'inkling':
+        child_env.setdefault('CUDA_HOME','/usr/local/cuda')
     with reserve_gpu(cfg) as gpu:
         # reserve_gpu rechecks memory, utilization and PIDs after acquiring flock.
         meta = {**provenance(cfg), 'gpu': gpu, 'python': str(executable), 'root': str(root)}
@@ -37,7 +41,7 @@ def main():
         print('[comparison] provenance='+json.dumps(meta, sort_keys=True), flush=True)
         print('::orx:: '+json.dumps({'phase': 'setup', 'step': 1, 'of': 1}), flush=True)
         command = [str(executable), '-m', module, '--config', str(cfg_path), '--out-dir', str(out)]
-        subprocess.run(command, check=True)
+        subprocess.run(command, check=True, env=child_env)
 
 
 if __name__ == '__main__':
