@@ -1,0 +1,10 @@
+<signal name="min_exact_rate" label="Minimum greedy exact request agreement" scale="100" unit="%" digits="1" better="higher" />
+<signal name="divergent_comparisons" label="Divergent request comparisons" digits="0" better="lower" />
+<signal name="ar_wall_ms" label="AR development decode wall time" unit="ms/tok" digits="3" better="lower" />
+<signal name="dspark_k7_wall_ms" label="DSpark k7 development decode wall time" unit="ms/tok" digits="3" better="lower" />
+<signal name="ours_fine7_wall_ms" label="Seven-bucket development decode wall time" unit="ms/tok" digits="3" better="lower" />
+<signal name="worker_decode_wall_ms_per_tok" label="Current method development decode wall time" unit="ms/tok" digits="3" better="lower" />
+<view headline="min_exact_rate worker_decode_wall_ms_per_tok">
+  <stats of="min_exact_rate divergent_comparisons ar_wall_ms dspark_k7_wall_ms ours_fine7_wall_ms" />
+  <text>B=1 greedy natural EOS; historical development prompts. Timing is diagnostic until the correctness gate passes; this is not the final five-repeat comparison.</text>
+</view>

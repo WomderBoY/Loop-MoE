@@ -1,0 +1,8 @@
+<signal name="min_exact_rate" label="Greedy exact agreement vs AR" scale="100" unit="%" digits="1" better="higher" />
+<signal name="divergent_comparisons" label="Divergent comparisons" digits="0" better="lower" />
+<signal name="lad_dev_acceptance" label="LAD development accepted prefix" digits="3" better="higher" />
+<signal name="lad_confirmation_acceptance" label="LAD confirmation accepted prefix" digits="3" better="higher" />
+<view headline="min_exact_rate lad_confirmation_acceptance">
+  <stats of="min_exact_rate divergent_comparisons lad_dev_acceptance lad_confirmation_acceptance" />
+  <text>Development integration gate; excluded from formal speed comparison until the method and target backend pass correctness.</text>
+</view>

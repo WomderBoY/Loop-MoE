@@ -1,0 +1,34 @@
+{
+  "status": "executable_full_prefix_diagnostic_not_incremental_port",
+  "formal_speed_eligible": false,
+  "upstream": {
+    "wavefront": {
+      "commit": "434520932897fcc1e26898891c7e2feaa6ab099f",
+      "sha256": {
+        "src/decoding/scheduler.py": "abb5c43dbbdc28244f3bcfafe4a7621de4f82eed27ab17d39a1f7528eb25ae4f",
+        "src/decoding/state.py": "9f48f746a5d1ef1dc05f6705e0776f4009b18224620fc1bdc208a25abae5d4d3",
+        "src/decoding/policy.py": "11eee49c57a9b3617fdf6c6523c85877eab0a7418d706e780dce507a34014356",
+        "src/decoding/blocks.py": "c7b4872c0702840e388ea7a62fcd70e2e220e1398db46c36e30a4c47caa1c863",
+        "src/decoding/acceptance.py": "c5d7676f875b923a5e50998e5aa3e889f0f6ac4ad0f26f996532343652b44b7a"
+      }
+    },
+    "loopspec": {
+      "commit": "41aa710ed7c9ce908cffa03597be5d1df19d7b56",
+      "sha256": {
+        "sglang_recurrent/loopspec/pipeline.py": "e68c71efcd79e3b755e43cd7b2831825a3db08e1e9c88df8ac7807080c6d9e33"
+      }
+    }
+  },
+  "deviations": [
+    "All prefix positions use readout depth; authors prefill full-depth prefix once.",
+    "Recompute prefix at each readout; no recurrent hidden reuse or branch-local physical KV.",
+    "Greedy only; stochastic proposal/residual policies not ported.",
+    "Eager native requests; cannot compare speed against graph DSpark/current."
+  ],
+  "remaining_work": [
+    "Split Inkling forward into prelude, one pass, depth-specific coda; preserve AttnRes stack, prelude_dests, previous-pass message bank.",
+    "Group scalar pass_idx lanes and gather/scatter persistent carry state.",
+    "Fork depth/branch-specific attention and short-convolution timelines, including distinct shallow/full coda histories.",
+    "Capture matched graphs only after incremental parity; include all rollback and scheduling in timing."
+  ]
+}
