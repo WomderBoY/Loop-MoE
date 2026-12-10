@@ -12,12 +12,22 @@ from unittest.mock import patch
 from loop_spec.comparison import gpu_binding as binding
 
 
-SINGLE_POLICY=json.loads(Path('configs/comparison/a800_gpu_policy.json').read_text())
+THREE_POLICY=json.loads(Path('configs/comparison/a800_gpu_policy.json').read_text())
+SINGLE_POLICY={'max_total_gpus':1,'pools':{'decode':['GPU-73cc6c34-532d-c8ce-60c6-412657ca5487'],'train':[]}}
 POLICY={'max_total_gpus':4,'pools':{'decode':['GPU-42cf5cdc-d5cd-d8ed-acf4-1b1c991a07db','GPU-a0aee7b2-87c3-d548-a04b-32f8cf9fdf54'],'train':['GPU-4d43a6de-6dfe-a35f-a240-0c1a823347ad','GPU-73cc6c34-532d-c8ce-60c6-412657ca5487']}}
 GPU=POLICY['pools']['decode'][0]
 
 
 class PolicyTests(unittest.TestCase):
+    def test_three_idle_cards_are_the_only_allowed_decoding_pool(self):
+        self.assertEqual(binding.validate_policy(THREE_POLICY),THREE_POLICY['pools'])
+        for change in ('occupied_card','train','fourth_card'):
+            p=copy.deepcopy(THREE_POLICY)
+            if change=='occupied_card':p['pools']['decode'][0]=GPU
+            if change=='train':p['pools']['train']=[GPU]
+            if change=='fourth_card':p['pools']['decode'].append(GPU)
+            with self.subTest(change=change),self.assertRaises(RuntimeError):binding.validate_policy(p)
+
     def test_gpu4_only_policy_disables_training_and_other_cards(self):
         self.assertEqual(binding.validate_policy(SINGLE_POLICY),SINGLE_POLICY['pools'])
         for change in ('other_card','train','two_cards'):

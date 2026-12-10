@@ -31,18 +31,26 @@ def canonical_uuid(value):
 def validate_policy(policy):
     if set(policy.get('pools',{}))!={'train','decode'}:
         raise RuntimeError('Declare both GPU role pools')
-    single=policy.get('max_total_gpus')==1
+    limit=policy.get('max_total_gpus')
+    single=limit==1
+    three=limit==3
     if single:
         if policy['pools']!={'train':[], 'decode':['GPU-73cc6c34-532d-c8ce-60c6-412657ca5487']}:
             raise RuntimeError('The Inkling-only policy permits physical GPU 4 exclusively, with training disabled')
-    elif policy.get('max_total_gpus')!=4:
+    elif three:
+        expected=['GPU-4d43a6de-6dfe-a35f-a240-0c1a823347ad',
+                  'GPU-73cc6c34-532d-c8ce-60c6-412657ca5487',
+                  'GPU-e6c905b1-74a3-d176-2e7e-4370b4a17b90']
+        if policy['pools']!={'train':[], 'decode':expected}:
+            raise RuntimeError('Inkling decoding is restricted to the three authorized GPUs 3, 4 and 6')
+    elif limit!=4:
         raise RuntimeError('Unsupported GPU policy limit')
     pools={}
     for role,values in policy['pools'].items():
-        if single and role=='train':
+        if (single or three) and role=='train':
             pools[role]=[]
             continue
-        if not isinstance(values,list) or not 1<=len(values)<=2:
+        if not isinstance(values,list) or not 1<=len(values)<=(3 if three else 2):
             raise RuntimeError('Each role must allow one or two physical GPU UUIDs')
         if any(not isinstance(v,str) or not v.startswith('GPU-') for v in values):
             raise RuntimeError('GPU policy requires physical UUIDs, never indices')
@@ -52,7 +60,8 @@ def validate_policy(policy):
     return pools
 
 
-def repin_drained_session_policy(root, policy, expected_previous, lock_dir='/tmp/loop_research_gpu_locks'):
+def repin_drained_session_policy(root, policy, expected_previous, lock_dir='/tmp/loop_research_gpu_locks',
+                                reason='Explicit user GPU policy change; all prior tracked runs terminal'):
     """Administrative transition only AFTER all tracked runs are terminal.
 
     Hold every existing experiment GPU lease and the policy lock while changing
@@ -72,8 +81,8 @@ def repin_drained_session_policy(root, policy, expected_previous, lock_dir='/tmp
         if previous!=expected_previous:
             raise RuntimeError('Policy changed since the terminal-run audit; refusing to replace it')
         audit={'previous_sha256':previous,'policy_sha256':digest,'policy':policy,
-               'reason':'User msg_2aa0fbbe: Inkling decoding on physical GPU 4 only; all prior tracked runs terminal'}
-        (directory/'inkling_gpu4_policy_transition.json').write_text(json.dumps(audit,indent=2)+'\n')
+               'reason':reason}
+        (directory/f'comparison_policy_transition_{digest}.json').write_text(json.dumps(audit,indent=2)+'\n')
         fp.seek(0);fp.truncate();fp.write(digest+'\n');fp.flush();os.fsync(fp.fileno())
     return audit
 
@@ -99,7 +108,7 @@ def reserve_pool_gpu(cfg):
     validate_task_role(cfg)
     path=Path('configs/comparison/a800_gpu_policy.json')
     policy=json.loads(path.read_text());pools=validate_policy(policy)
-    if policy['max_total_gpus']==1:
+    if policy['max_total_gpus'] in (1,3):
         job=cfg.get('comparison',{})
         if cfg.get('model')!='inkling' or cfg.get('gpu_role')!='decode':
             raise RuntimeError('Only Inkling decoding is enabled in this experiment round')

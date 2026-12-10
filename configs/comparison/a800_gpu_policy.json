@@ -1,9 +1,11 @@
 {
-  "version": "a800-inkling-gpu4-only-v2",
-  "max_total_gpus": 1,
+  "version": "a800-inkling-three-idle-v3",
+  "max_total_gpus": 3,
   "pools": {
     "decode": [
-      "GPU-73cc6c34-532d-c8ce-60c6-412657ca5487"
+      "GPU-4d43a6de-6dfe-a35f-a240-0c1a823347ad",
+      "GPU-73cc6c34-532d-c8ce-60c6-412657ca5487",
+      "GPU-e6c905b1-74a3-d176-2e7e-4370b4a17b90"
     ],
     "train": []
   }
