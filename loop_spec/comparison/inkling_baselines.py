@@ -9,6 +9,7 @@ from this module is eligible for a method-speed comparison table.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -59,6 +60,27 @@ def load_wavefront(root: Path):
             importlib.import_module(name + ".policy"))
 
 
+@contextmanager
+def temporary_loop_depth(config, depth: int):
+    """Use the installed config's writable override; restore None exactly.
+
+    num_loop_passes is a read-only computed property in pinned vLLM. Setting
+    loop_num_passes changes its result without rewriting checkpoint metadata.
+    This diagnostic deliberately requests shallow depths at runtime, rather
+    than reconstructing or loading a new reduced-depth serving model.
+    """
+    if not hasattr(config, "loop_num_passes"):
+        raise RuntimeError("Installed Inkling config lacks loop_num_passes override")
+    original = config.loop_num_passes
+    config.loop_num_passes = depth
+    try:
+        if config.num_loop_passes != depth:
+            raise RuntimeError("Installed Inkling depth override is ineffective")
+        yield
+    finally:
+        config.loop_num_passes = original
+
+
 class VLLMFullPrefixOracle:
     """One eager native model; new request/cache lifetime for every readout.
 
@@ -103,10 +125,10 @@ class VLLMFullPrefixOracle:
             logits = original(*args, **kwargs)
             captured.append(logits.detach().clone())
             return logits
-        original_depth = self.config.num_loop_passes
         outer.compute_logits = capture
-        self.config.num_loop_passes = depth
+        depth_context = temporary_loop_depth(self.config, depth)
         try:
+            depth_context.__enter__()
             result = self.llm.generate([{"prompt_token_ids": prefix}],
                                       SamplingParams(max_tokens=1, temperature=0,
                                                      ignore_eos=True), use_tqdm=False)
@@ -122,7 +144,7 @@ class VLLMFullPrefixOracle:
             return logits
         finally:
             outer.compute_logits = original
-            self.config.num_loop_passes = original_depth
+            depth_context.__exit__(*sys.exc_info())
 
     def predict(self, prefix: list[int], depth: int) -> int:
         return int(self.logits(prefix, depth).argmax().item())
