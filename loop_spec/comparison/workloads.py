@@ -13,7 +13,12 @@ def report(phase, step, total, **m):
 
 
 def call(module, *args):
-    subprocess.run([sys.executable,'-m',module,*map(str,args)],check=True)
+    expected=os.environ['LOOP_RESERVED_GPU_UUID']
+    verify=not (module.endswith('loopahead_prepare') and args and args[0]=='prepare')
+    command=[sys.executable,'-m','loop_spec.comparison.bound_worker',
+             '--expected-gpu-uuid',expected,'--module',module]
+    if verify:command.append('--verify-cuda')
+    subprocess.run([*command,'--',*map(str,args)],check=True)
 
 
 def ifm_gate(cfg,root,out):
@@ -78,6 +83,8 @@ def inkling_incremental(cfg,root,out):
 
 
 def inkling_authors(cfg,root,out):
+    from .gpu_binding import verify_cuda_identity
+    verify_cuda_identity(os.environ['LOOP_RESERVED_GPU_UUID'])
     from .inkling_baselines import VLLMFullPrefixOracle, generate_reference, verify_sources
     from loop_spec.phase1.prompts import format_prompt_for_inkling
     report('diagnose',0,1)
@@ -124,13 +131,41 @@ def loopahead_pilot(cfg,root,out):
            lad_confirmation_acceptance=summary['confirmation']['macro_acceptance'])
 
 
+def loopahead_resume(cfg,root,out):
+    job=cfg['comparison'];kind=cfg['model']
+    previous=root/'runs'/job['resume_run'];teacher=previous/'teacher'
+    report('collect',0,1)
+    args=['collect','--prepared',previous/'prepared','--output',teacher,
+          '--model',root/'models'/cfg['local_dir'],'--model-kind',kind,
+          '--xllm',root/'xllm-loop','--max-new',64,'--max-prompt',256,'--resume']
+    if 'contract' not in json.loads((teacher/'manifest.json').read_text()):
+        args+=['--adopt-legacy-provenance',previous/'launch_provenance.json']
+    call('loop_spec.comparison.loopahead_prepare',*args)
+    report('collect',1,1)
+    report('train',0,1)
+    call('loop_spec.comparison.loopahead_train','--teacher',teacher,'--output',out/'head')
+    summary=json.loads((out/'head/summary.json').read_text())
+    report('train',1,1,lad_dev_acceptance=summary['dev']['macro_acceptance'],
+           lad_confirmation_acceptance=summary['confirmation']['macro_acceptance'])
+
+
+def inkling_qpath(cfg,root,out):
+    job=cfg['comparison'];report('qpath',0,len(job['request_ids']))
+    for i,rid in enumerate(job['request_ids']):
+        call('loop_spec.comparison.inkling_qpath_diagnostic','--model',root/'models'/cfg['local_dir'],
+             '--saved-run',root/'runs'/job['saved_run'],'--request-id',rid,'--capacity',256,
+             '--output',out/(rid+'.json'))
+        report('qpath',i+1,len(job['request_ids']))
+
+
 def main():
     p=argparse.ArgumentParser();p.add_argument('--config',required=True);p.add_argument('--out-dir',required=True)
     args=p.parse_args();cfg=json.loads(Path(args.config).read_text());out=Path(args.out_dir)
     out.mkdir(parents=True,exist_ok=True);root=Path(os.environ['LOOP_COMPARE_ROOT'])
     task=cfg['comparison']['task']
     {'ifm_gate':ifm_gate,'ifm_author':ifm_author,'inkling_incremental':inkling_incremental,
-     'inkling_author_smoke':inkling_authors,'loopahead_pilot':loopahead_pilot}[task](cfg,root,out)
+     'inkling_qpath':inkling_qpath,'inkling_author_smoke':inkling_authors,
+     'loopahead_pilot':loopahead_pilot,'loopahead_resume':loopahead_resume}[task](cfg,root,out)
 
 
 if __name__=='__main__':main()

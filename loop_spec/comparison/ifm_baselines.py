@@ -79,6 +79,7 @@ def rowwise_linear(enabled: bool):
             return original(x, weight, bias)
         return torch.cat([original(rows[i:i+1], weight, bias) for i in range(len(rows))], 0).reshape(
             *x.shape[:-1], weight.shape[0])
+    linear._ifm_base_linear = getattr(original,"_ifm_base_linear",original)
     torch.nn.functional.linear = linear
     try:
         yield
@@ -344,7 +345,14 @@ def native_fullprefix_fidelity(engine:StaticKVIFMEngine,token_ids:Sequence[int],
     """
     from ..phase2.ifm_phase2 import FastIFMPhase2Engine
     tokens=torch.tensor([list(token_ids)],dtype=torch.long,device=engine.device)
-    native=engine.model(tokens,multi_segments=False,cache=None)
+    active_linear=torch.nn.functional.linear
+    # A controlled rowwise intervention must not silently change the supposedly
+    # original native reference itself. Keep the original F.linear for this arm.
+    torch.nn.functional.linear=getattr(active_linear,"_ifm_base_linear",active_linear)
+    try:
+        native=engine.model(tokens,multi_segments=False,cache=None)
+    finally:
+        torch.nn.functional.linear=active_linear
     while isinstance(native,(tuple,list)):
         native=native[0]
     if not isinstance(native,torch.Tensor) or native.ndim!=3:
@@ -355,6 +363,7 @@ def native_fullprefix_fidelity(engine:StaticKVIFMEngine,token_ids:Sequence[int],
     dynamic.reset()
     dynamic_logits=dynamic.forward_full(token_ids,capture_routing=False)["logits"][-tail:].clone()
     return {"path":"same_full_prefix_no_incremental_equivalence_claim",
+            "native_linear":"original_F.linear_without_rowwise_intervention",
             "input_length":len(token_ids),"compared_tail":min(tail,len(token_ids)),
             "native_vs_static":compare_logits(native,static),
             "native_vs_dynamic":compare_logits(native,dynamic_logits),
@@ -377,6 +386,9 @@ def load_author(name: str, root: str | Path):
     commit = subprocess.check_output(["git","-C",str(root),"rev-parse","HEAD"],text=True).strip()
     if commit != AUTHOR_COMMITS[name]:
         raise RuntimeError(f"{name} source is {commit}; expected {AUTHOR_COMMITS[name]}")
+    control_path="src/decoding" if name=="wavefront" else "sglang_recurrent/loopspec"
+    if subprocess.run(["git","-C",str(root),"diff","--quiet","HEAD","--",control_path],check=False).returncode:
+        raise RuntimeError(f"{name} pinned control sources have local edits")
     return _import_author(name,root)
 
 
@@ -784,22 +796,31 @@ def generate_author(backend:ComparisonIFMBackend,prompt_ids:Sequence[int],*,meth
         return {"tokens":[],"decode_tokens":0,"decode_wall_ms":0.0}
     if len(prompt_ids)+max_new_tokens+1>backend.engine.static_kv_max_len:
         raise ValueError("L + G + 1 exceeds KV capacity")
+    # Source verification/import is setup, never per-request model latency.
+    blocks=AuthorWaveFrontBlocks(backend,author_root) if method=="wavefront" else None
+    pipeline=load_author("loopspec",author_root) if method=="loopspec" else None
     _sync(backend.engine)
     t0=time.perf_counter()
+    ev0=torch.cuda.Event(enable_timing=True) if backend.device.type=="cuda" else None
+    ev1=torch.cuda.Event(enable_timing=True) if ev0 else None
     if method=="wavefront":
         backend.configure_post_depths(None)
-        blocks=AuthorWaveFrontBlocks(backend,author_root)
-        # The author's scheduler owns prefill and TTFT; measure its prefill
-        # boundary with this wrapper, then preserve its original control flow.
-        original=blocks.prefill
         timing={}
-        def timed_prefill(*args,**kwargs):
-            result=original(*args,**kwargs)
-            _sync(backend.engine)
-            timing["decode_start"]=time.perf_counter()
-            return result
-        blocks.prefill=timed_prefill
         policy=blocks.policy_mod.SsdPolicy(T_total=backend.recurrences,T_draft=draft_depth,mode="greedy")
+        base_sampler=policy.make_sampler()
+        class TimedSampler:
+            def __call__(self,logits,position):
+                result=base_sampler(logits,position)
+                if "decode_start" not in timing:
+                    _sync(backend.engine)
+                    timing["decode_start"]=time.perf_counter()
+                    if ev0: ev0.record()
+                return result
+            def draft(self,*args,**kwargs):
+                return base_sampler.draft(*args,**kwargs)
+            def verify(self,*args,**kwargs):
+                return base_sampler.verify(*args,**kwargs)
+        policy.make_sampler=lambda:TimedSampler()
         if len(eos_ids)>1:
             raise ValueError("pinned WaveFront takes one EOS ID; provide the model's primary EOS")
         tokens,trace=blocks.scheduler.generate_wavefront_dynamic(blocks,
@@ -808,7 +829,6 @@ def generate_author(backend:ComparisonIFMBackend,prompt_ids:Sequence[int],*,meth
         detail=asdict(trace)
         td=timing["decode_start"]
     else:
-        pipeline=load_author("loopspec",author_root)
         schedule=pipeline.PipelineSchedule(backend.recurrences,draft_depth,second_step)
         backend.configure_post_depths([stage+1 for stage in schedule.endpoint_stages])
         first=int(backend.prefill(prompt_ids).argmax())
@@ -816,13 +836,16 @@ def generate_author(backend:ComparisonIFMBackend,prompt_ids:Sequence[int],*,meth
                                       second_step=second_step,eos_ids=eos_ids)
         _sync(backend.engine)
         td=time.perf_counter()
+        if ev0: ev0.record()
         if first in set(eos_ids): tokens=[first]
         else: tokens=pipeline.continue_pipelined(first,max_new_tokens,executor)
         detail=executor.metrics
+    if ev1: ev1.record()
     _sync(backend.engine)
     end=time.perf_counter()
     return {"method":method,"tokens":list(tokens),"decode_tokens":max(0,len(tokens)-1),
             "decode_wall_ms":(end-td)*1000,"request_wall_ms":(end-t0)*1000,
+            "decode_device_ms":float(ev0.elapsed_time(ev1)) if ev0 else None,
             "ttft_ms":(td-t0)*1000,"author_commit":AUTHOR_COMMITS[method],
             "backend":"eager_sparse_branch_reference","draft_mechanism":"native_shallow_readout",
             "detail":detail,"calls":dict(backend.calls)}
@@ -877,7 +900,9 @@ def generate_matched(backend:ComparisonIFMBackend,prompt_ids:Sequence[int],*,met
             parent=lane
             continue
         k=min(draft_k,max_new_tokens-len(tokens))
-        drafts,probs=draft_runner.draft_k_cudagraph(cur_h,tokens[-1],k)
+        # This comparison lane is eager for both target and learned draft.
+        # Avoid first-use capture/JIT or a graph/eager backend mismatch in timing.
+        drafts,probs=draft_runner.draft_k_eager(cur_h,tokens[-1],k)
         lanes=[]
         prev=parent
         for i,tok in enumerate([tokens[-1]]+drafts):

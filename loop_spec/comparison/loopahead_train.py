@@ -7,7 +7,7 @@ import random
 from pathlib import Path
 import torch
 from torch.nn import functional as F
-from .loopahead_head import BlockDrafter
+from .loopahead_head import make_drafter
 
 
 def pairs(data, count, seed):
@@ -58,10 +58,19 @@ def train(root, output, cfg):
     root,output = Path(root),Path(output)
     manifest = json.loads((root/'manifest.json').read_text())
     assert manifest['state']=='complete' and manifest['audit']['zero_overlap']
+    if 'contract' in manifest:
+        from .loopahead_resume import verify_teacher,fingerprint_target
+        verify_teacher(root,manifest['contract']['prepared_path'])
+        if fingerprint_target(manifest['target']['model_path'])!=manifest['contract']['target']:raise ValueError('Target checkpoint/tokenizer changed before training')
+    elif manifest['target']['model_kind']!='inkling':raise ValueError('Unversioned IFM teacher must be explicitly adopted')
+    from .loopahead_resume import require_gpu_binding
+    require_gpu_binding()
     assert torch.cuda.is_available(), 'Train only on allocated server GPU'
     torch.manual_seed(cfg['seed'])
     weights = torch.load(root/'projections.pt',weights_only=True,map_location='cuda')
-    model = BlockDrafter(cfg,'r1',weights['embedding'],weights['head']).cuda()
+    cfg=dict(cfg)
+    if manifest['target'].get('readout_softcap'):cfg['readout_softcap']=manifest['target']['readout_softcap']
+    model = make_drafter(cfg,'r1',weights['embedding'],weights['head']).cuda()
     sets = {s:[torch.load(root/r['file'],weights_only=True) for r in manifest['records'] if r['split']==s] for s in ('train','dev','confirmation')}
     assert all(sets.values())
     output.mkdir(parents=True,exist_ok=False)

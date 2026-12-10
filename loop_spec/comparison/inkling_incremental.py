@@ -26,6 +26,18 @@ def _inference_mode(function):
     return wrapped
 
 
+def validate_kernel_page_stride(group):
+    """Contiguous working pages must not span other layers' packed pages."""
+    kernel_size = group.kernel_block_size or group.kv_cache_spec.block_size
+    natural_stride = group.kv_cache_spec.block_size // kernel_size
+    actual_stride = group.kernel_block_stride
+    if actual_stride not in (0, natural_stride):
+        raise RuntimeError(
+            f"Interleaved packed KV pages unsupported: kernel_block_stride={actual_stride}, "
+            f"contiguous stride={natural_stride}. Use a layer-compact LBNHC cache layout; "
+            "do not bypass native packed-page mapping.")
+
+
 class NativeB1CacheContext:
     """Direct B1 metadata over reserved physical pages of native cache owners.
 
@@ -42,6 +54,7 @@ class NativeB1CacheContext:
         owners = runner.vllm_config.compilation_config.static_forward_context
         for group_list in runner.attn_groups:
             for group in group_list:
+                validate_kernel_page_stride(group)
                 builder = group.get_metadata_builder()
                 block_size = group.kernel_block_size or group.kv_cache_spec.block_size
                 blocks = (capacity + block_size - 1) // block_size
@@ -84,7 +97,7 @@ class NativeB1CacheContext:
                 cache[blocks, :, offsets, :] = 0
 
     @contextmanager
-    def forward(self, positions):
+    def forward(self, positions, *, audit=None):
         import torch
         from vllm.config import set_current_vllm_config
         from vllm.config.compilation import CUDAGraphMode
@@ -115,9 +128,27 @@ class NativeB1CacheContext:
                     num_reqs=1, num_actual_tokens=q, max_query_len=q,
                     max_seq_len=end + 1, block_table_tensor=table,
                     slot_mapping=slots, positions=positions,
-                    is_prefilling=torch.tensor([q > 1], dtype=torch.bool))
+                    is_prefilling=torch.tensor([start == 0], dtype=torch.bool))
                 built[key] = builder.build(0, cm), slots
             metadata[name], slot_mappings[name] = built[key]
+        if audit is not None:
+            audit.update(positions=host_positions, query_start_loc=q_cpu.tolist(),
+                         seq_lens=seq_cpu.tolist(), is_prefilling=start == 0, groups=[])
+            seen = set()
+            for name, _, _, size, _, _, builder, _ in self.entries:
+                if id(builder) in seen:
+                    continue
+                seen.add(id(builder))
+                md = metadata[name]
+                item = {"example_layer": name, "builder": type(builder).__name__,
+                        "block_size": size}
+                for field in ("slot_mapping", "query_start", "seq_idx", "query_lens_cpu",
+                              "seq_lens_cpu", "num_decode_reqs", "num_prefill_reqs",
+                              "num_decode_tokens", "num_prefill_tokens"):
+                    value = getattr(md, field, None)
+                    if value is not None:
+                        item[field] = value.tolist() if hasattr(value, "tolist") else value
+                audit["groups"].append(item)
         with torch.inference_mode(), set_current_vllm_config(self.runner.vllm_config):
             with set_forward_context(metadata, self.runner.vllm_config,
                                      num_tokens=q, cudagraph_runtime_mode=CUDAGraphMode.NONE,

@@ -92,3 +92,28 @@ class BlockDrafter(nn.Module):
     def forward(self, features, anchors, horizons=None):
         return F.linear(self.hidden_states(features, anchors, horizons), self.head_weight)
 
+
+
+def load_adapted_head(checkpoint, embedding_weight, head_weight, *, model_kind):
+    """Load our newly trained head; reject another architecture's checkpoint."""
+    saved = torch.load(checkpoint, map_location='cpu', weights_only=True)
+    if saved['target']['model_kind'] != model_kind:
+        raise ValueError('LAD checkpoint belongs to a different target architecture')
+    if saved['upstream'] != '562719e77e944e9e3df2365a98dcd54c3b8cf51c':
+        raise ValueError('LAD checkpoint source revision mismatch')
+    model = make_drafter(saved['config'], saved['variant'], embedding_weight, head_weight)
+    model.load_state_dict(saved['model'])
+    return model.to(embedding_weight.device).eval().requires_grad_(False)
+
+
+class SoftcappedDrafter(BlockDrafter):
+    """Inkling adaptation: preserve the target's fixed monotonic logit softcap."""
+    def forward(self, features, anchors, horizons=None):
+        logits = super().forward(features, anchors, horizons)
+        cap = float(self.config['readout_softcap'])
+        return cap * torch.tanh(logits.float() / cap)
+
+
+def make_drafter(config, variant, embedding_weight, head_weight):
+    cls = SoftcappedDrafter if config.get('readout_softcap', 0) else BlockDrafter
+    return cls(config, variant, embedding_weight, head_weight)

@@ -9,7 +9,10 @@ import subprocess
 import sys
 import uuid
 
-from loop_spec.preflight import provenance, reserve_gpu
+from loop_spec.preflight import provenance
+from .gpu_binding import reserve_pool_gpu,validate_task_role
+
+reserve_gpu=reserve_pool_gpu
 
 
 def reserved_child_environment(gpu, executable, env_kind):
@@ -26,6 +29,9 @@ def reserved_child_environment(gpu, executable, env_kind):
     # Models use logical cuda:0; only this physical UUID may be visible to them.
     env['CUDA_VISIBLE_DEVICES'] = gpu_uuid
     env['CUDA_DEVICE_ORDER'] = 'PCI_BUS_ID'
+    env['LOOP_RESERVED_GPU_UUID'] = gpu_uuid
+    env.setdefault('MAX_JOBS','2')
+    env.setdefault('TORCHINDUCTOR_COMPILE_THREADS','2')
     env['PATH'] = str(executable.parent) + os.pathsep + env.get('PATH','')
     if env_kind == 'inkling':
         env.setdefault('CUDA_HOME','/usr/local/cuda')
@@ -51,6 +57,7 @@ def main():
     cfg = json.loads(cfg_path.read_text())
     if cfg.get('launch_suspended'):
         raise RuntimeError('This comparison run is suspended after the GPU binding incident; no worker will start')
+    validate_task_role(cfg)
     root = Path(os.environ['LOOP_COMPARE_ROOT'])
     out = Path(args.out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -66,12 +73,15 @@ def main():
     with reserve_gpu(cfg) as gpu:
         # reserve_gpu rechecks memory, utilization and PIDs after acquiring flock.
         child_env = reserved_child_environment(gpu,executable,env_kind)
+        child_env['LOOP_BINDING_RECORD_DIR']=str(out/'bindings')
         meta = {**provenance(cfg), 'gpu': gpu, 'python': str(executable), 'root': str(root),
                 'worker_cuda_visible_devices':child_env['CUDA_VISIBLE_DEVICES']}
         (out/'launch_provenance.json').write_text(json.dumps(meta, indent=2)+'\n')
         print('[comparison] provenance='+json.dumps(meta, sort_keys=True), flush=True)
         print('::orx:: '+json.dumps({'phase': 'setup', 'step': 1, 'of': 1}), flush=True)
-        command = [str(executable), '-m', module, '--config', str(cfg_path), '--out-dir', str(out)]
+        command = [str(executable), '-m', 'loop_spec.comparison.bound_worker',
+                   '--expected-gpu-uuid',gpu['uuid'],'--module',module,'--',
+                   '--config', str(cfg_path), '--out-dir', str(out)]
         require_idle_binding(gpu,child_env)
         subprocess.run(command, check=True, env=child_env)
 
