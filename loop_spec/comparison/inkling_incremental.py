@@ -474,7 +474,7 @@ class IncrementalLoopSpecExecutor:
                 names = []
                 for i in indexes:
                     layer = self.model.layers[i]
-                    names.append(layer.attention._pass_cache(pass_idx)[0])
+                    names.append(layer.attn._pass_cache(pass_idx)[0])
                     names.append(layer.conv_states[pass_idx].prefix)
                 if any(name not in self.entries for name in names):
                     raise RuntimeError(f"Native cache owner missing for {role}/{pass_idx}")

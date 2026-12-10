@@ -2,6 +2,8 @@
 import itertools
 import types
 import unittest
+from unittest.mock import patch
+from loop_spec.comparison import inkling_incremental as incremental
 
 from loop_spec.comparison.inkling_incremental import (
     BranchNode, IncrementalLoopSpecExecutor, cache_token_row, clear_cache_rows,
@@ -165,6 +167,28 @@ class SharedPagePoolTests(unittest.TestCase):
                 saved['a']['kernel_base'] = 0
                 with self.assertRaisesRegex(RuntimeError, 'physical page range differs'):
                     NativeB1CacheContext.restore_prefix.__wrapped__(ctx, saved)
+
+
+class LoopSpecConstructionTests(unittest.TestCase):
+    def test_role_lookup_uses_native_attn_module_not_attention_method(self):
+        layers=[]; entries=[]
+        for i in range(4):
+            names=[f'layer{i}.attn.pass{p}' for p in range(3)]
+            conv=[types.SimpleNamespace(prefix=f'layer{i}.conv.pass{p}') for p in range(3)]
+            attn=types.SimpleNamespace(_pass_cache=lambda p, names=names:(names[p],None))
+            layers.append(types.SimpleNamespace(attn=attn,attention=lambda *a:None,conv_states=conv))
+            entries.extend((name,None,None,None,None,None,None,None) for name in names+[c.prefix for c in conv])
+        model=types.SimpleNamespace(loop_core=range(1,3),layers=layers)
+        runner=types.SimpleNamespace(model=types.SimpleNamespace(model=model),device='cpu')
+        pipeline=types.SimpleNamespace(PipelineSchedule=lambda *a:types.SimpleNamespace())
+        with patch.object(incremental,'InklingRecurrentPrimitives',return_value=types.SimpleNamespace(total_depth=3)),\
+             patch.object(incremental,'NativeB1CacheContext',return_value=types.SimpleNamespace(entries=entries)),\
+             patch.object(IncrementalLoopSpecExecutor,'_prefill',return_value=7):
+            executor=IncrementalLoopSpecExecutor(runner,pipeline,[1,2])
+        self.assertEqual(executor.first,7)
+        self.assertEqual(executor.role_names['pre',0],['layer0.attn.pass0','layer0.conv.pass0'])
+        self.assertEqual(executor.role_names['core',2],['layer1.attn.pass2','layer1.conv.pass2','layer2.attn.pass2','layer2.conv.pass2'])
+        self.assertEqual(executor.role_names['post',0],['layer3.attn.pass0','layer3.conv.pass0'])
 
 
 if __name__ == '__main__': unittest.main()
