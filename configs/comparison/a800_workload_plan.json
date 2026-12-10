@@ -1,0 +1,14 @@
+{
+  "plan": [
+    {
+      "phase": "setup",
+      "of": 1,
+      "unit": "stage"
+    },
+    {
+      "phase": "diagnose",
+      "of": 1,
+      "unit": "stage"
+    }
+  ]
+}
