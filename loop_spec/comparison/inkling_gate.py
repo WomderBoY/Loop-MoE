@@ -200,7 +200,7 @@ def main():
     report('audit_modes',0,len(modes))
     payloads={}
     for i,mode in enumerate(modes):
-        command=[sys.executable,'-m',__name__,'--config',args.config,'--out-dir',str(out),
+        command=[sys.executable,'-m','loop_spec.comparison.inkling_gate','--config',args.config,'--out-dir',str(out),
                  '--worker',mode,'--prompts',str(prompt_path)]
         subprocess.run(command,check=True)
         payload=json.loads((out/(mode+'.json')).read_text())
