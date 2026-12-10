@@ -1,0 +1,88 @@
+{
+  "ifm-cuda-smoke.json": {
+    "passed": true,
+    "torch": "2.13.0+cu130",
+    "triton": "3.7.1",
+    "gpu": "NVIDIA A800-SXM4-80GB",
+    "uuid": "GPU-4d43a6de-6dfe-a35f-a240-0c1a823347ad",
+    "capability": [
+      8,
+      0
+    ],
+    "checks": [
+      "BF16 matmul",
+      "SM80 Triton JIT"
+    ]
+  },
+  "inkling-cuda-smoke.json": {
+    "passed": true,
+    "torch": "2.14.0+cu130",
+    "triton": "3.8.0",
+    "gpu": "NVIDIA A800-SXM4-80GB",
+    "uuid": "GPU-1c1808a1-63e5-34a4-6831-9c3a1c0008af",
+    "capability": [
+      8,
+      0
+    ],
+    "checks": [
+      "BF16 matmul",
+      "SM80 Triton JIT"
+    ]
+  },
+  "inkling-ar-model-smoke.json": {
+    "passed": true,
+    "mode": "ar",
+    "new_tokens": 4,
+    "tokens": [
+      200001,
+      200008,
+      371,
+      150409
+    ],
+    "scope": "one prompt, at most four generated tokens, eager loading check; not a benchmark"
+  },
+  "inkling-dspark-model-smoke.json": {
+    "passed": true,
+    "mode": "dspark",
+    "new_tokens": 4,
+    "tokens": [
+      200001,
+      200008,
+      371,
+      150409
+    ],
+    "scope": "one prompt, at most four generated tokens, eager loading check; not a benchmark"
+  },
+  "ifm-model-smoke.json": {
+    "ouro": {
+      "passed": true,
+      "tokens": [
+        [
+          13
+        ]
+      ],
+      "gpu": "GPU-1c1808a1-63e5-34a4-6831-9c3a1c0008af",
+      "scope": "native eager model loading and one token; not a benchmark"
+    },
+    "huginn": {
+      "passed": true,
+      "tokens": [
+        [
+          13
+        ]
+      ],
+      "gpu": "GPU-1c1808a1-63e5-34a4-6831-9c3a1c0008af",
+      "scope": "native eager model loading and one token; not a benchmark"
+    }
+  },
+  "ifm-installed-version-check.json": {
+    "passed": true,
+    "checked_distributions": 159,
+    "mismatches": []
+  },
+  "inkling-installed-version-check.json": {
+    "passed": true,
+    "checked_distributions": 205,
+    "mismatches": []
+  }
+}

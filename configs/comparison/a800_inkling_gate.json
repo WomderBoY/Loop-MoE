@@ -1,0 +1,21 @@
+{
+  "idea": "a800_comparison",
+  "model": "inkling",
+  "local_dir": "thinkingmachines__Inkling-2-Mini",
+  "seed": 20261210,
+  "min_vram_mib": 70000,
+  "gpu_index": null,
+  "gpu_wait_for_sibling_sec": 0,
+  "max_model_len": 1536,
+  "gpu_memory_utilization": 0.70,
+  "comparison_module": "loop_spec.comparison.inkling_gate",
+  "phase3_step1a": {"async_scheduling": true, "spec_max_b": 16},
+  "probe_relative_path": "artifacts/inkling/d08461e5-2408-4aef-8425-f43db0180fd0/step1a_probe.pt",
+  "prompts_relative_path": "artifacts/inkling/d08461e5-2408-4aef-8425-f43db0180fd0/step1a_prompts.json",
+  "comparison": {
+    "modes": ["ar", "dspark_k7", "ours_fine7"],
+    "eval_per_domain": 2,
+    "max_new_tokens": 64,
+    "scope": "historical development correctness gate; not final timing table"
+  }
+}
