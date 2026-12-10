@@ -1,0 +1,24 @@
+{
+  "plan": [
+    {
+      "phase": "setup",
+      "of": 1,
+      "unit": "stage"
+    },
+    {
+      "phase": "prepare",
+      "of": 1,
+      "unit": "stage"
+    },
+    {
+      "phase": "collect",
+      "of": 1,
+      "unit": "stage"
+    },
+    {
+      "phase": "train",
+      "of": 1,
+      "unit": "stage"
+    }
+  ]
+}
