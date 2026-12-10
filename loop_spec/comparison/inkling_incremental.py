@@ -189,12 +189,24 @@ class NativeB1CacheContext:
             blocks, offsets = positions // size + self.page_ranges[name]["kernel_base"], positions % size
             clear_cache_rows(cache, axis, blocks, offsets)
 
+    def _selected_entries(self, names=None):
+        if names is None:
+            return self.entries
+        names = list(names)
+        if len(set(names)) != len(names):
+            raise ValueError("Duplicate cache owner names in prefix selection")
+        available = {entry[0]: entry for entry in self.entries}
+        missing = set(names) - set(available)
+        if missing:
+            raise ValueError(f"Unknown cache owners in prefix selection: {sorted(missing)}")
+        return [available[name] for name in names]
+
     @_inference_mode
-    def snapshot_prefix(self, length):
+    def snapshot_prefix(self, length, names=None):
         if not 0 <= length <= self.capacity:
             raise ValueError("Prefix snapshot outside context capacity")
         snapshot = {}
-        for name, _, cache, size, _, _, _, _ in self.entries:
+        for name, _, cache, size, _, _, _, _ in self._selected_entries(names):
             base = self.page_ranges[name]["kernel_base"]
             count = (length + size - 1) // size
             snapshot[name] = {"kernel_base": base, "blocks": count,
@@ -202,8 +214,12 @@ class NativeB1CacheContext:
         return snapshot
 
     @_inference_mode
-    def restore_prefix(self, snapshot):
-        for name, _, cache, _, _, _, _, _ in self.entries:
+    def restore_prefix(self, snapshot, names=None):
+        entries = self._selected_entries(names)
+        missing = {entry[0] for entry in entries} - set(snapshot)
+        if missing:
+            raise RuntimeError(f"Prefix snapshot lacks selected cache owners: {sorted(missing)}")
+        for name, _, cache, _, _, _, _, _ in entries:
             saved = snapshot[name]
             base, count = saved["kernel_base"], saved["blocks"]
             pages = self.page_ranges[name]
@@ -487,14 +503,32 @@ class IncrementalLoopSpecExecutor:
         return torch.arange(position, position + length, dtype=torch.long, device=self.device)
 
     def _prefill(self):
+        """Author request.py:111-182: pre/core once, post at EACH endpoint.
+
+        A coda has attention and convolution in Inkling. The q1/q2/final
+        prompt histories must be built from that depth's own recurrent carry,
+        not borrowed from the final prompt. coda() clones carry internally.
+        """
         import torch
         positions = self._positions(0, len(self.prompt_ids))
         ids = torch.tensor(self.prompt_ids, device=self.device, dtype=torch.long)
+        post_names = self.role_names["post", 0]
+        self.post_prompt_cache = {}
+        final_logits = None
         with self.cache.forward(positions):
-            hidden = self.model(positions, self.model.embed_input_ids(ids))
-            if isinstance(hidden, tuple):
-                hidden = hidden[0]
-            return int(self.runner.model.compute_logits(hidden[-1:])[0].argmax().item())
+            carry = self.primitives.prelude(positions, self.model.embed_input_ids(ids))
+            for stage in range(self.primitives.total_depth):
+                self.primitives.advance(carry)
+                if stage not in self.schedule.endpoint_kinds:
+                    continue
+                hidden = self.primitives.coda(carry)
+                self.post_prompt_cache[stage] = self.cache.snapshot_prefix(
+                    len(self.prompt_ids), names=post_names)
+                if stage == self.primitives.total_depth - 1:
+                    final_logits = self.runner.model.compute_logits(hidden[-1:])[0]
+        if final_logits is None:
+            raise RuntimeError("LoopSpec prompt did not reach final readout endpoint")
+        return int(final_logits.argmax().item())
 
     def _row(self, name, position):
         _, _, tensor, size, _, axis, _, _ = self.entries[name]
@@ -502,6 +536,12 @@ class IncrementalLoopSpecExecutor:
         return cache_token_row(tensor, size, axis, position, base)
 
     def _hydrate(self, node, names, endpoint):
+        if endpoint is not None:
+            if endpoint not in self.post_prompt_cache:
+                raise RuntimeError(f"Missing post prompt timeline for endpoint {endpoint}")
+            # Restoring whole prefix pages can cover generated slots in the
+            # last page. Restore branch ancestors AFTER this, then clear self.
+            self.cache.restore_prefix(self.post_prompt_cache[endpoint], names=names)
         for ancestor in node.ancestors():
             for name in names:
                 key = name, endpoint

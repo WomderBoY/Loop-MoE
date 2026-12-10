@@ -191,4 +191,107 @@ class LoopSpecConstructionTests(unittest.TestCase):
         self.assertEqual(executor.role_names['post',0],['layer3.attn.pass0','layer3.conv.pass0'])
 
 
+class PostPromptTimelineTests(unittest.TestCase):
+    def context(self):
+        tensor = Tensor4D(2, block_size=2, num_blocks=7)
+        ctx = object.__new__(NativeB1CacheContext)
+        ctx.capacity = 6
+        ctx.page_ranges = {'post': {'kernel_base': 1, 'kernel_end': 4},
+                           'core': {'kernel_base': 4, 'kernel_end': 7}}
+        ctx.entries = [(name, None, tensor, 2, 3, 2, None, None) for name in ('post', 'core')]
+        # Run actual cache restoration with CPU coordinate doubles, bypassing
+        # only the decorator that imports torch for inference tensor handling.
+        ctx.restore_prefix = lambda snapshot, names=None: NativeB1CacheContext.restore_prefix.__wrapped__(ctx, snapshot, names)
+        return tensor, ctx
+
+    def test_narrow_snapshot_validates_names_and_preserves_other_roles(self):
+        tensor, ctx = self.context()
+        saved = NativeB1CacheContext.snapshot_prefix.__wrapped__(ctx, 3, names=['post'])
+        self.assertEqual(set(saved), {'post'})
+        core_before = tensor[4:7].values
+        cache_token_row(tensor, 2, 2, 0, 1).zero_()
+        ctx.restore_prefix(saved, names=['post'])
+        self.assertEqual(tensor[4:7].values, core_before)
+        with self.assertRaisesRegex(ValueError, 'Unknown cache owners'):
+            NativeB1CacheContext.snapshot_prefix.__wrapped__(ctx, 3, names=['missing'])
+        with self.assertRaisesRegex(ValueError, 'Duplicate cache owner'):
+            NativeB1CacheContext.snapshot_prefix.__wrapped__(ctx, 3, names=['post', 'post'])
+        with self.assertRaisesRegex(RuntimeError, 'lacks selected cache owners'):
+            ctx.restore_prefix(saved, names=['core'])
+
+    def test_real_post_hydrate_restores_depth_prompt_before_ancestor_tail(self):
+        tensor, ctx = self.context()
+        executor = object.__new__(IncrementalLoopSpecExecutor)
+        executor.cache, executor.entries = ctx, {entry[0]: entry for entry in ctx.entries}
+        executor.post_prompt_cache = {}
+        for endpoint in (0, 1, 2):
+            for pos in range(3):
+                cache_token_row(tensor, 2, 2, pos, 1).copy_(Row(values=[100 * (endpoint + 1) + pos] * 4))
+            # The full last prefix page includes source position 3. Its zero
+            # must not overwrite the ancestor restored after the prefix copy.
+            cache_token_row(tensor, 2, 2, 3, 1).zero_()
+            executor.post_prompt_cache[endpoint] = NativeB1CacheContext.snapshot_prefix.__wrapped__(ctx, 3, names=['post'])
+        root = BranchNode(0, 1, 3)
+        child = BranchNode(1, 2, 4, root)
+        for endpoint in (0, 1, 2):
+            root.rows['post', endpoint] = Row(values=[1000 + endpoint] * 4)
+        for endpoint in (2, 0, 1, 0):
+            executor._hydrate(child, ['post'], endpoint)
+            self.assertEqual(executor._row('post', 0).values, [100 * (endpoint + 1)] * 4)
+            self.assertEqual(executor._row('post', 2).values, [100 * (endpoint + 1) + 2] * 4)
+            self.assertEqual(executor._row('post', 3).values, [1000 + endpoint] * 4)
+            self.assertEqual(executor._row('post', 4).values, [0] * 4)
+        # Work-page mutation cannot change a saved endpoint prompt.
+        executor._row('post', 0).zero_()
+        executor._hydrate(child, ['post'], 0)
+        self.assertEqual(executor._row('post', 0).values, [100] * 4)
+        before = dict(tensor.data)
+        with self.assertRaisesRegex(RuntimeError, 'Missing post prompt timeline'):
+            executor._hydrate(child, ['post'], 9)
+        self.assertEqual(tensor.data, before)
+
+    def test_prefill_runs_pre_core_once_and_post_at_each_endpoint(self):
+        from contextlib import nullcontext
+        from unittest.mock import patch
+        events = []
+        class Choice:
+            def __init__(self, value): self.value = value
+            def __getitem__(self, index): return self
+            def argmax(self): return self
+            def item(self): return self.value
+        class Primitive:
+            total_depth = 3
+            def prelude(self, positions, embeds):
+                events.append('pre')
+                return types.SimpleNamespace(depth=0)
+            def advance(self, carry):
+                carry.depth += 1
+                events.append(('core', carry.depth))
+            def coda(self, carry):
+                events.append(('post', carry.depth))
+                return Choice(100 + carry.depth)
+        class Cache:
+            def forward(self, positions): return nullcontext()
+            def snapshot_prefix(self, length, names):
+                return {'post': {'depth': events[-1][1], 'saved_names': list(names)}}
+        executor = object.__new__(IncrementalLoopSpecExecutor)
+        executor.prompt_ids, executor.device = [1, 2, 3], 'cpu'
+        executor._positions = lambda start, length: list(range(start, start + length))
+        executor.role_names = {('post', 0): ['post']}
+        executor.model = types.SimpleNamespace(embed_input_ids=lambda ids: ids)
+        executor.runner = types.SimpleNamespace(model=types.SimpleNamespace(compute_logits=lambda hidden: [hidden]))
+        executor.cache, executor.primitives = Cache(), Primitive()
+        fake_torch = types.SimpleNamespace(tensor=lambda data, **kwargs: data, long='long')
+        for endpoints in ({0: 'q1', 2: 'final'}, {0: 'q1', 1: 'q2', 2: 'final'}):
+            events.clear()
+            executor.schedule = types.SimpleNamespace(endpoint_kinds=endpoints)
+            with patch.dict('sys.modules', {'torch': fake_torch}):
+                first = executor._prefill()
+            self.assertEqual(first, 103)
+            self.assertEqual(events.count('pre'), 1)
+            self.assertEqual([e for e in events if isinstance(e, tuple) and e[0] == 'core'], [('core', 1), ('core', 2), ('core', 3)])
+            self.assertEqual([e[1] for e in events if isinstance(e, tuple) and e[0] == 'post'], [stage + 1 for stage in endpoints])
+            self.assertEqual(set(executor.post_prompt_cache), set(endpoints))
+
+
 if __name__ == '__main__': unittest.main()

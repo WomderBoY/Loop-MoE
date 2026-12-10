@@ -121,4 +121,92 @@ class SchedulingTests(unittest.TestCase):
                     self.assertEqual(stopped["token_ids"], ar["token_ids"][:ar["token_ids"].index(eos) + 1])
 
 
+
+
+class SparseBranchTests(unittest.TestCase):
+    def test_retention_preserves_uninitialized_child_parent(self):
+        from loop_spec.comparison.inkling_incremental import BranchNode, retain_sparse_nodes
+        root = BranchNode(0, 10, 3)
+        a = BranchNode(1, 11, 4, root)
+        b = BranchNode(2, 12, 4, root)
+        a1 = BranchNode(3, 13, 5, a)
+        nodes = {n.branch: n for n in (root, a, b, a1)}
+        lane = types.SimpleNamespace(branch=4, parent_branch=3)
+        retained = retain_sparse_nodes(nodes, [lane])
+        self.assertEqual(set(retained), {0, 1, 3})
+        self.assertEqual([n.branch for n in a1.ancestors()], [0, 1])
+        self.assertEqual(retain_sparse_nodes(nodes, []), {})
+
+    def test_hydration_restores_branch_and_endpoint_without_alias(self):
+        from loop_spec.comparison.inkling_incremental import BranchNode, IncrementalLoopSpecExecutor
+        class Cell:
+            def __init__(self, value=0): self.value = value
+            def copy_(self, other): self.value = other.value
+            def clone(self): return Cell(self.value)
+            def zero_(self): self.value = 0
+        root = BranchNode(0, 10, 3)
+        left, right = BranchNode(1, 11, 4, root), BranchNode(2, 12, 4, root)
+        root.rows['coda', 0], root.rows['coda', 2] = Cell(10), Cell(30)
+        left.rows['coda', 0], right.rows['coda', 0] = Cell(11), Cell(12)
+        a, b = BranchNode(3, 13, 5, left), BranchNode(4, 14, 5, right)
+        working = {}
+        executor = object.__new__(IncrementalLoopSpecExecutor)
+        executor._row = lambda name, pos: working.setdefault((name, pos), Cell(-1))
+        executor.post_prompt_cache = {0: {}, 2: {}}
+        executor.cache = types.SimpleNamespace(restore_prefix=lambda snapshot, names: None)
+        executor._hydrate(a, ['coda'], 0)
+        self.assertEqual([working['coda', p].value for p in (3, 4, 5)], [10, 11, 0])
+        working['coda', 5].value = 13
+        executor._snapshot(a, ['coda'], 0)
+        executor._hydrate(b, ['coda'], 0)
+        self.assertEqual([working['coda', p].value for p in (3, 4, 5)], [10, 12, 0])
+        self.assertEqual(a.rows['coda', 0].value, 13)
+        # Final endpoint uses another root timeline, and missing speculative
+        # ancestors must fail instead of silently reading stale work pages.
+        direct = BranchNode(5, 15, 4, root)
+        executor._hydrate(direct, ['coda'], 2)
+        self.assertEqual(working['coda', 3].value, 30)
+        with self.assertRaisesRegex(RuntimeError, 'Missing ancestor cache timeline'):
+            executor._hydrate(a, ['coda'], 2)
+
+
+class NativeSourceContractTests(unittest.TestCase):
+    def test_interleaved_page_mapping_is_rejected(self):
+        from loop_spec.comparison.inkling_incremental import validate_kernel_page_stride
+        group = types.SimpleNamespace(kernel_block_size=16, kernel_block_stride=4,
+                                      kv_cache_spec=types.SimpleNamespace(block_size=64))
+        validate_kernel_page_stride(group)
+        group.kernel_block_stride = 0
+        validate_kernel_page_stride(group)
+        group.kernel_block_stride = 12
+        with self.assertRaisesRegex(RuntimeError, 'Interleaved packed KV pages'):
+            validate_kernel_page_stride(group)
+
+    def test_saved_teacher_reconstruction_rejects_wrong_prompt(self):
+        import tempfile
+        import json
+        import hashlib
+        from loop_spec.comparison.inkling_qpath_diagnostic import saved_qpath_inputs
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            row = {'id': 'text', 'prompt': 'hello',
+                   'input_sha256': hashlib.sha256(b'hello').hexdigest()}
+            (path/'frozen_development_prompts.json').write_text(json.dumps([row]))
+            (path/'ar.json').write_text(json.dumps({'rows': [
+                {'request_id': 'text', 'prompt_len': 2, 'token_ids': [7, 8, 9]}]}))
+            (path/'dspark_k7.json').write_text(json.dumps({'rows': [
+                {'request_id': 'text', 'token_ids': [7, 8, 10]}]}))
+            with patch('loop_spec.phase1.prompts.format_prompt_for_inkling', return_value=[1, 2]):
+                prompt, teacher, other, source = saved_qpath_inputs(path, 'text', None)
+            self.assertEqual((prompt, teacher, other), ([1, 2], [7, 8, 9], [7, 8, 10]))
+            self.assertTrue(source['saved_prompt_length_verified'])
+            with patch('loop_spec.phase1.prompts.format_prompt_for_inkling', return_value=[1]):
+                with self.assertRaisesRegex(ValueError, 'Reconstructed prompt length'):
+                    saved_qpath_inputs(path, 'text', None)
+            row['prompt'] = 'changed'
+            (path/'frozen_development_prompts.json').write_text(json.dumps([row]))
+            with self.assertRaisesRegex(ValueError, 'content hash differs'):
+                saved_qpath_inputs(path, 'text', None)
+
+
 if __name__ == "__main__": unittest.main()

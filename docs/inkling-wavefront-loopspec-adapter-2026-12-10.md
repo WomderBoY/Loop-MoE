@@ -155,3 +155,11 @@ A800 的真实构造错误揭示此前将 attention 视作 `[B,N,H,C]` 的假设
 reset、后缀回滚、稀疏 `_row`/hydrate/snapshot 和 q-path prefix 快照/恢复全部使用实际基址；不再操作 tensor 的前若干页。输出记录 group ID、manager/kernel 区间、形状与 stride。q-path metadata audit 还记录真实 block table。未修改 recurrent primitives。
 
 14 项 CPU 测试通过，其中新增共享存储测试让两个 group view 故意引用同一字典坐标页，检查 group 写入/重置/快照恢复/后缀回滚互不覆盖、null page 保留、manager→kernel 比例映射与物理容量越界。修复是否恢复真实生成一致性仍待 root 在正确绑定的 GPU 上验收；本 delegate 未启动模型或 CUDA。
+
+## LoopSpec 每个 endpoint 的 prompt post 时间线
+
+已按固定作者 `request.py:111-182` 修正：prelude 与所有 core pass 对 prompt 各执行一次，q1、可选 q2 和 final 处分别对该深度 carry 执行 coda，并仅保存 post owner 的 prompt KV/sconv 页。首个 token 取 final 读出。每次 post hydrate 必须先恢复该 endpoint 的 prompt 页，再恢复分支祖先行，最后清除当前行；顺序不能颠倒，因为 prompt 的末页可能也覆盖生成 token 槽位。WaveFront 的共享 coda 时间线不变。
+
+`cache.snapshot_prefix(length, names=None)` 与 `restore_prefix(snapshot, names=None)` 支持显式、校验过的 owner 子集，避免复制无关的 pre/core 缓存。缺失 endpoint 或选中 owner 时直接失败。同步包含 root 已确认的 `layer.attn` 模块访问修正，没有重复添加其 constructor 测试。
+
+17 项 CPU 检查通过，新增实际 prefill 控制流和实际 post hydrate 测试，验证三种 prompt 深度区别、q1/q2 endpoint 集合、一次 prelude/各 core 执行次数、恢复先于祖先行、快照不别名以及缺失 endpoint 不写缓存。未运行模型或 CUDA；数值正确性由 root 后续验收。
