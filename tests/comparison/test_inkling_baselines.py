@@ -194,7 +194,7 @@ class NativeSourceContractTests(unittest.TestCase):
             (path/'frozen_development_prompts.json').write_text(json.dumps([row]))
             (path/'ar.json').write_text(json.dumps({'rows': [
                 {'request_id': 'text', 'prompt_len': 2, 'token_ids': [7, 8, 9]}]}))
-            (path/'dspark_k7.json').write_text(json.dumps({'rows': [
+            (path/'ours_fine7.json').write_text(json.dumps({'rows': [
                 {'request_id': 'text', 'token_ids': [7, 8, 10]}]}))
             with patch('loop_spec.phase1.prompts.format_prompt_for_inkling', return_value=[1, 2]):
                 prompt, teacher, other, source = saved_qpath_inputs(path, 'text', None)

@@ -8,16 +8,12 @@
   "local_dir": "thinkingmachines__Inkling-2-Mini",
   "comparison_module": "loop_spec.comparison.workloads",
   "comparison": {
-    "task": "inkling_author_eval",
-    "source_run": "d5c20713-409c-4346-a10f-a6568e81b079",
-    "max_new_tokens": 64,
-    "repeats": 1,
-    "methods": [
-      "native_ar",
-      "incremental_ar",
-      "loopspec_q1",
-      "loopspec_q2"
-    ]
+    "task": "inkling_qpath",
+    "saved_run": "d5c20713-409c-4346-a10f-a6568e81b079",
+    "request_ids": [
+      "expanded-text-003"
+    ],
+    "candidate_method": "ours_fine7"
   },
   "launch_suspended": false,
   "gpu_role": "decode"

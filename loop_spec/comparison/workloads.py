@@ -154,8 +154,13 @@ def inkling_qpath(cfg,root,out):
     for i,rid in enumerate(job['request_ids']):
         call('loop_spec.comparison.inkling_qpath_diagnostic','--model',root/'models'/cfg['local_dir'],
              '--saved-run',root/'runs'/job['saved_run'],'--request-id',rid,'--capacity',256,
+             '--candidate-method',job.get('candidate_method','ours_fine7'),
              '--output',out/(rid+'.json'))
-        report('qpath',i+1,len(job['request_ids']))
+        result=json.loads((out/(rid+'.json')).read_text())['paths']
+        report('qpath',i+1,len(job['request_ids']),
+               q8_auto_argmax_mismatches=result['q8_auto']['q1_argmax_mismatch_count'],
+               q8_auto_max_temperature1_tv=result['q8_auto']['max_temperature1_tv_vs_q1'],
+               q1_primitive_argmax_mismatches=result['q1_primitives']['q1_argmax_mismatch_count'])
 
 
 def inkling_author_eval(cfg,root,out):

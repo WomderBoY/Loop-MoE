@@ -27,6 +27,28 @@ def decode_threshold(cache, threshold):
             builder.reorder_batch_threshold = original
 
 
+def distribution_metrics(reference, candidate):
+    """Temperature-one logit analysis, separate from greedy decoding at T=0."""
+    log_p=reference.double().log_softmax(dim=-1)
+    log_q=candidate.double().log_softmax(dim=-1)
+    p,q=log_p.exp(),log_q.exp()
+    return {'temperature1_tv_vs_q1':float((p-q).abs().sum()*0.5),
+            'temperature1_kl_q1_to_path':max(0.0,float((p*(log_p-log_q)).sum())),
+            'temperature1_kl_path_to_q1':max(0.0,float((q*(log_q-log_p)).sum()))}
+
+
+def check_distribution_metrics():
+    import math
+    import torch
+    p=torch.tensor([math.log(.5),math.log(.5)],dtype=torch.float64)
+    q=torch.tensor([math.log(.75),math.log(.25)],dtype=torch.float64)
+    metrics=distribution_metrics(p,q)
+    if abs(metrics['temperature1_tv_vs_q1']-.25)>1e-12 or abs(metrics['temperature1_kl_q1_to_path']-.5*math.log(4/3))>1e-12:
+        raise RuntimeError('Temperature-one distribution summary failed its CPU numeric contract')
+    shifted=distribution_metrics(q,q+7)
+    if shifted['temperature1_tv_vs_q1']>1e-12:raise RuntimeError('Probability distance incorrectly depends on constant logit shift')
+
+
 def compare_teacher_logits(paths, teacher_ids, *, candidate_ids=None):
     """All paths predict identical fixed teacher prefixes, never own continuations."""
     reference = paths['q1_monolithic']
@@ -43,6 +65,7 @@ def compare_teacher_logits(paths, teacher_ids, *, candidate_ids=None):
                      'teacher_token': wanted, 'teacher_logit': float(row[wanted]),
                      'teacher_is_argmax': int(top.indices[0]) == wanted,
                      'max_abs_logit_vs_q1': float((row.float() - reference[position].float()).abs().max())}
+            entry.update(distribution_metrics(reference[position],row))
             if other is not None:
                 entry.update(candidate_token=other, candidate_logit=float(row[other]),
                              teacher_minus_candidate=float(row[wanted] - row[other]))
@@ -52,20 +75,25 @@ def compare_teacher_logits(paths, teacher_ids, *, candidate_ids=None):
                          if int(logits[i].argmax()) != int(reference[i].argmax())]
         output[name] = {'positions': rows, 'teacher_mismatch_positions': mismatches,
                         'first_teacher_mismatch': mismatches[0] if mismatches else None,
-                        'first_q1_mismatch': q1_mismatches[0] if q1_mismatches else None}
+                        'first_q1_mismatch': q1_mismatches[0] if q1_mismatches else None,
+                        'q1_argmax_mismatch_count':len(q1_mismatches),
+                        'max_temperature1_tv_vs_q1':max(r['temperature1_tv_vs_q1'] for r in rows),
+                        'max_temperature1_kl_q1_to_path':max(r['temperature1_kl_q1_to_path'] for r in rows)}
     return output
 
 
-def saved_qpath_inputs(saved_run, request_id, tokenizer):
+def saved_qpath_inputs(saved_run, request_id, tokenizer, *, candidate_method='ours_fine7'):
     """Rebuild the frozen prompt with the same formatter; validate provenance."""
     from ..phase1.prompts import format_prompt_for_inkling
     source = Path(saved_run)
     prompts = json.loads((source / 'frozen_development_prompts.json').read_text())
     ar_rows = json.loads((source / 'ar.json').read_text())['rows']
-    dspark_rows = json.loads((source / 'dspark_k7.json').read_text())['rows']
+    if candidate_method not in ('ours_fine7','dspark_k7'):
+        raise ValueError('Unknown saved candidate method')
+    candidate_rows = json.loads((source / (candidate_method+'.json')).read_text())['rows']
     prompt = next(row for row in prompts if row['id'] == request_id)
     ar = next(row for row in ar_rows if row['request_id'] == request_id)
-    candidate = next(row for row in dspark_rows if row['request_id'] == request_id)
+    candidate = next(row for row in candidate_rows if row['request_id'] == request_id)
     digest = hashlib.sha256(prompt['prompt'].encode()).hexdigest()
     if prompt.get('input_sha256') != digest:
         raise ValueError('Frozen saved prompt content hash differs')
@@ -77,6 +105,7 @@ def saved_qpath_inputs(saved_run, request_id, tokenizer):
         raise ValueError('Saved teacher/candidate trajectories must have matching nonzero lengths')
     return ids, teacher, alternative, {
         'saved_run': str(source), 'request_id': request_id, 'prompt_sha256': digest,
+        'candidate_method':candidate_method,
         'prompt_token_sha256': hashlib.sha256(json.dumps(ids, separators=(',', ':')).encode()).hexdigest(),
         'saved_prompt_length_verified': True,
         'prompt_token_identity_limit': 'saved gate retained raw prompts and lengths, not original token ID hashes',
@@ -140,7 +169,9 @@ def teacher_forced_qpath(runner, prompt_ids, teacher_ids, *, capacity=512, candi
             'prompt_tokens': len(prompt_ids), 'teacher_tokens': len(teacher_ids),
             'prefill_count': 1, 'prefill_metadata': prefill_audit,
             'paths': compare_teacher_logits(paths, teacher_ids, candidate_ids=candidate_ids),
-            'metadata': audits}
+            'metadata': audits,
+            'distribution_analysis':{'temperature':1.0,'decoding_temperature':0.0,
+                'scope':'fixed-prefix eager logits, not the empirical output distribution of the current CUDA-graph implementation'}}
 
 
 def main():
@@ -151,6 +182,7 @@ def main():
     parser.add_argument('--teacher-ids', type=Path)
     parser.add_argument('--saved-run', type=Path)
     parser.add_argument('--request-id')
+    parser.add_argument('--candidate-method',choices=('ours_fine7','dspark_k7'),default='ours_fine7')
     parser.add_argument('--candidate-ids', type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--capacity', type=int, default=512)
@@ -161,11 +193,12 @@ def main():
             parser.error('--saved-run requires --request-id and excludes explicit token-array inputs')
     elif not args.prompt_ids or not args.teacher_ids:
         parser.error('provide --saved-run/--request-id or --prompt-ids/--teacher-ids')
+    check_distribution_metrics()
     oracle = VLLMFullPrefixOracle(args.model, max_model_len=args.max_model_len)
     provenance = None
     if args.saved_run:
         prompt, teacher, candidate, provenance = saved_qpath_inputs(
-            args.saved_run, args.request_id, oracle.llm.get_tokenizer())
+            args.saved_run, args.request_id, oracle.llm.get_tokenizer(),candidate_method=args.candidate_method)
     else:
         prompt, teacher = json.loads(args.prompt_ids.read_text()), json.loads(args.teacher_ids.read_text())
         candidate = json.loads(args.candidate_ids.read_text()) if args.candidate_ids else None
