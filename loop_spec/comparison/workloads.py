@@ -69,7 +69,7 @@ def ifm_author(cfg,root,out):
 
 
 def inkling_incremental(cfg,root,out):
-    report('incremental_pilot',0,1)
+    report('incremental_pilot',0,5)
     source=root/'runs'/cfg['comparison']['reference_run']/'inkling_author_smoke.json'
     prompt=json.loads(source.read_text())['prompt_token_ids']
     ids=out/'prompt_ids.json';ids.write_text(json.dumps(prompt)+'\n')
@@ -78,7 +78,7 @@ def inkling_incremental(cfg,root,out):
          '--max-new-tokens',cfg['comparison']['max_new_tokens'],'--capacity',256,
          '--output',out/'inkling_incremental_pilot.json')
     result=json.loads((out/'inkling_incremental_pilot.json').read_text())
-    report('incremental_pilot',1,1,min_exact_rate=min(float(v['native_ar_parity']) for k,v in result.items() if k!='native_ar'),
+    report('incremental_pilot',5,5,min_exact_rate=min(float(v['native_ar_parity']) for k,v in result.items() if k!='native_ar'),
            divergent_comparisons=sum(not v['native_ar_parity'] for k,v in result.items() if k!='native_ar'))
 
 

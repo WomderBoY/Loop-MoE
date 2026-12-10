@@ -38,6 +38,44 @@ def validate_kernel_page_stride(group):
             "do not bypass native packed-page mapping.")
 
 
+def native_cache_token_axis(owner, cache, block_size):
+    """Pinned vLLM exposes logical [B,H,N,C] views for every cache owner.
+
+    vllm/v1/kv_cache_interface.py:299-315,359-367 defines this independently
+    of physical layout stride order. Inkling attention transposes axes 1/2
+    only when deriving its attention-kernel view (attention.py:360-369).
+    Never infer a token axis from equal-sized dimensions.
+    """
+    heads = int(owner.num_kv_heads)
+    width = int(owner.head_size if hasattr(owner, "stream_ranges") else 2 * owner.head_dim)
+    expected_tail = (heads, block_size, width)
+    if cache.ndim != 4 or tuple(cache.shape[1:]) != expected_tail:
+        raise RuntimeError(
+            f"Unsupported native BHNC cache for {owner.prefix}: {tuple(cache.shape)}; "
+            f"expected [blocks,{heads},{block_size},{width}]")
+    return 2
+
+
+def cache_token_row(cache, block_size, token_axis, position):
+    """Return a writable [heads,channels] row under an explicit layout contract."""
+    block, offset = divmod(position, block_size)
+    if token_axis == 1:
+        return cache[block, offset]
+    if token_axis == 2:
+        return cache[block, :, offset, :]
+    raise ValueError(f"Unsupported explicit token axis {token_axis}")
+
+
+def clear_cache_rows(cache, token_axis, blocks, offsets):
+    """Vectorized suffix invalidation; independent of physical tensor strides."""
+    if token_axis == 1:
+        cache[blocks, offsets] = 0
+    elif token_axis == 2:
+        cache[blocks, :, offsets, :] = 0
+    else:
+        raise ValueError(f"Unsupported explicit token axis {token_axis}")
+
+
 class NativeB1CacheContext:
     """Direct B1 metadata over reserved physical pages of native cache owners.
 
@@ -51,6 +89,7 @@ class NativeB1CacheContext:
         self.runner, self.capacity = runner, capacity
         self.device = runner.device
         self.entries = []
+        self.layout_audit = []
         owners = runner.vllm_config.compilation_config.static_forward_context
         for group_list in runner.attn_groups:
             for group in group_list:
@@ -62,16 +101,18 @@ class NativeB1CacheContext:
                 for name in group.layer_names:
                     owner = owners[name]
                     cache = owner.kv_cache
-                    # Native sconv layout [blocks,H,block_size,D], attention
-                    # layout [blocks,block_size,H,2*head_dim]. Do not guess based
-                    # on coincidentally equal dimensions: classify by owner API.
-                    is_conv = hasattr(owner, "stream_ranges")
-                    token_axis = 2 if is_conv else 1
-                    if cache.ndim != 4 or cache.shape[token_axis] != block_size:
-                        raise RuntimeError(f"Unsupported cache layout for {name}: {tuple(cache.shape)}, block_size={block_size}")
+                    # Logical BHNC for BOTH attention and sconv, independent
+                    # of LBNHC versus other physical stride layouts.
+                    token_axis = native_cache_token_axis(owner, cache, block_size)
                     if cache.shape[0] < blocks:
                         raise RuntimeError(f"Insufficient reserved pages for {name}: need {blocks}, have {cache.shape[0]}")
                     self.entries.append((name, owner, cache, block_size, blocks, token_axis, builder, block_table))
+                    self.layout_audit.append({
+                        "owner": name, "owner_class": type(owner).__name__,
+                        "shape": list(cache.shape), "strides": list(cache.stride()),
+                        "token_axis": token_axis, "kernel_block_size": block_size,
+                        "kernel_block_stride": group.kernel_block_stride,
+                    })
         if not self.entries:
             raise RuntimeError("No native cache owners found")
         self.reset()
@@ -91,10 +132,7 @@ class NativeB1CacheContext:
         positions = torch.arange(position, self.capacity, device=self.device, dtype=torch.long)
         for _, _, cache, size, _, axis, _, _ in self.entries:
             blocks, offsets = positions // size, positions % size
-            if axis == 1:
-                cache[blocks, offsets] = 0
-            else:
-                cache[blocks, :, offsets, :] = 0
+            clear_cache_rows(cache, axis, blocks, offsets)
 
     @contextmanager
     def forward(self, positions, *, audit=None):
@@ -261,7 +299,7 @@ def generate_incremental_wavefront(runner, prompt_ids: list[int], *, upstream_ro
     torch.cuda.synchronize(runner.device)
     return {"method": "wavefront", "backend": "native_incremental_eager_experimental",
             "token_ids": tokens, "diagnostic_wall_s": time.perf_counter() - start,
-            "formal_speed_eligible": False,
+            "formal_speed_eligible": False, "cache_layouts": blocks.cache.layout_audit,
             "trace": {"cycles": trace.n_r_calls, "rejections": trace.n_drafts_rejected}}
 
 
@@ -292,7 +330,7 @@ def generate_incremental_ar(runner, prompt_ids: list[int], *, max_new_tokens: in
     torch.cuda.synchronize(runner.device)
     return {"method": "ar", "backend": "native_incremental_eager_experimental",
             "token_ids": tokens, "diagnostic_wall_s": time.perf_counter() - start,
-            "formal_speed_eligible": False}
+            "formal_speed_eligible": False, "cache_layouts": blocks.cache.layout_audit}
 
 
 class BranchNode:
@@ -382,8 +420,7 @@ class IncrementalLoopSpecExecutor:
 
     def _row(self, name, position):
         _, _, tensor, size, _, axis, _, _ = self.entries[name]
-        block, offset = divmod(position, size)
-        return tensor[block, offset] if axis == 1 else tensor[block, :, offset, :]
+        return cache_token_row(tensor, size, axis, position)
 
     def _hydrate(self, node, names, endpoint):
         for ancestor in node.ancestors():
@@ -494,7 +531,7 @@ def generate_incremental_loopspec(runner, prompt_ids: list[int], *, upstream_roo
     torch.cuda.synchronize(runner.device)
     return {"method": "loopspec", "backend": "native_incremental_eager_experimental",
             "token_ids": tokens, "diagnostic_wall_s": time.perf_counter() - start,
-            "formal_speed_eligible": False,
+            "formal_speed_eligible": False, "cache_layouts": executor.cache.layout_audit,
             "trace": {"cycles": executor.cycles, "rejections": executor.rejections,
                       "q2_acceptances": executor.q2_acceptances}}
 
@@ -518,24 +555,27 @@ def main():
     native = generate_reference('ar', oracle, prompt, upstream_root=args.upstream_root,
                                 max_new_tokens=args.max_new_tokens, eos_token_id=args.eos_token_id)
     rows = {'native_ar': native}
+    print('::orx:: '+json.dumps({'phase':'incremental_pilot','step':1,'of':5}),flush=True)
     # Save every successfully completed mode before attempting the next one.
     # A later failure leaves the preceding actual streams reviewable.
     def save():
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(rows, indent=2) + '\n')
     save()
-    for name, function, extra in (
+    for completed, (name, function, extra) in enumerate((
         ('incremental_ar', generate_incremental_ar, {}),
         ('wavefront_d1', generate_incremental_wavefront, {'upstream_root': args.upstream_root}),
         ('loopspec_q1', generate_incremental_loopspec, {'upstream_root': args.upstream_root}),
         ('loopspec_q2', generate_incremental_loopspec, {'upstream_root': args.upstream_root, 'second_step': 2}),
-    ):
+    ),2):
         row = function(oracle.runner, prompt, max_new_tokens=args.max_new_tokens,
                        capacity=args.capacity, eos_token_id=args.eos_token_id, **extra)
         row['native_ar_parity'] = row['token_ids'] == native['token_ids']
         rows[name] = row
         save()
         print(json.dumps({'mode': name, 'parity': row['native_ar_parity'], 'tokens': row['token_ids']}), flush=True)
+        print('::orx:: '+json.dumps({'phase':'incremental_pilot','step':completed,'of':5,
+              'm':{'min_exact_rate':min(float(v['native_ar_parity']) for k,v in rows.items() if k!='native_ar')}}),flush=True)
         if not row['native_ar_parity']:
             raise SystemExit(2)
 

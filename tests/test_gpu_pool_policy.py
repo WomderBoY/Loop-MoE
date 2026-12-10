@@ -12,11 +12,50 @@ from unittest.mock import patch
 from loop_spec.comparison import gpu_binding as binding
 
 
-POLICY=json.loads(Path('configs/comparison/a800_gpu_policy.json').read_text())
+SINGLE_POLICY=json.loads(Path('configs/comparison/a800_gpu_policy.json').read_text())
+POLICY={'max_total_gpus':4,'pools':{'decode':['GPU-42cf5cdc-d5cd-d8ed-acf4-1b1c991a07db','GPU-a0aee7b2-87c3-d548-a04b-32f8cf9fdf54'],'train':['GPU-4d43a6de-6dfe-a35f-a240-0c1a823347ad','GPU-73cc6c34-532d-c8ce-60c6-412657ca5487']}}
 GPU=POLICY['pools']['decode'][0]
 
 
 class PolicyTests(unittest.TestCase):
+    def test_gpu4_only_policy_disables_training_and_other_cards(self):
+        self.assertEqual(binding.validate_policy(SINGLE_POLICY),SINGLE_POLICY['pools'])
+        for change in ('other_card','train','two_cards'):
+            p=copy.deepcopy(SINGLE_POLICY)
+            if change=='other_card':p['pools']['decode']=[GPU]
+            if change=='train':p['pools']['train']=[GPU]
+            if change=='two_cards':p['pools']['decode'].append(GPU)
+            with self.subTest(change=change),self.assertRaises(RuntimeError):binding.validate_policy(p)
+
+    def test_policy_transition_requires_drained_gpu_leases(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);leases=root/'leases';leases.mkdir()
+            old=binding.pin_session_policy(root,POLICY)
+            with (leases/'gpu_4.lock').open('a+') as fp:
+                fcntl.flock(fp.fileno(),fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    binding.repin_drained_session_policy(root,SINGLE_POLICY,old,leases)
+                self.assertEqual((root/'locks/comparison_gpu_policy.lock').read_text().strip(),old)
+            with self.assertRaises(RuntimeError):
+                binding.repin_drained_session_policy(root,SINGLE_POLICY,'stale',leases)
+            audit=binding.repin_drained_session_policy(root,SINGLE_POLICY,old,leases)
+            self.assertEqual(audit['policy_sha256'],binding.pin_session_policy(root,SINGLE_POLICY))
+            with self.assertRaises(RuntimeError):binding.pin_session_policy(root,POLICY)
+
+    def test_reduced_scope_rejects_training_ifm_and_dspark_before_reservation(self):
+        cfg={'model':'inkling','gpu_role':'decode','comparison_module':'loop_spec.comparison.inkling_gate',
+             'comparison':{'task':'inkling_gate','modes':['ar','ours_fine7']}}
+        for variant in ('train','ifm','dspark'):
+            job=copy.deepcopy(cfg)
+            if variant=='train':job.update(gpu_role='train',comparison_module='loop_spec.comparison.workloads',comparison={'task':'loopahead_pilot'})
+            if variant=='ifm':job['model']='ifm_ouro'
+            if variant=='dspark':job['comparison']['modes'].append('dspark_k7')
+            with patch('pathlib.Path.read_text',return_value=json.dumps(SINGLE_POLICY)),\
+                 patch('loop_spec.preflight.reserve_gpu') as reserve, self.assertRaises(RuntimeError):
+                with binding.reserve_pool_gpu(job):pass
+            reserve.assert_not_called()
+
     def test_task_cannot_train_on_decode_pool(self):
         with self.assertRaises(RuntimeError):binding.validate_task_role({'gpu_role':'decode','comparison_module':'loop_spec.comparison.workloads','comparison':{'task':'loopahead_pilot'}})
         with self.assertRaises(RuntimeError):binding.validate_task_role({'gpu_role':'train','comparison':{'task':'unknown'}})

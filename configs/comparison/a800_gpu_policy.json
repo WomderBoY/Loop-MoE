@@ -1,1 +1,10 @@
-{"version":"a800-comparison-four-card-v1","max_total_gpus":4,"pools":{"decode":["GPU-42cf5cdc-d5cd-d8ed-acf4-1b1c991a07db","GPU-a0aee7b2-87c3-d548-a04b-32f8cf9fdf54"],"train":["GPU-4d43a6de-6dfe-a35f-a240-0c1a823347ad","GPU-73cc6c34-532d-c8ce-60c6-412657ca5487"]}}
+{
+  "version": "a800-inkling-gpu4-only-v2",
+  "max_total_gpus": 1,
+  "pools": {
+    "decode": [
+      "GPU-73cc6c34-532d-c8ce-60c6-412657ca5487"
+    ],
+    "train": []
+  }
+}
